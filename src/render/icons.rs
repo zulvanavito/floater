@@ -2,7 +2,10 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, PixmapRef, Transform};
+use tiny_skia::{
+    Color, FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Rect,
+    Stroke, Transform,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -73,7 +76,11 @@ impl IconCache {
             return self.sprites.get(&key).map(Vec::as_slice);
         }
 
-        let sprite = extract_shell_icon_sprite(&key.0, is_dir)?;
+        let sprite = if !is_dir && matches!(key.0.as_str(), "__text" | "__url" | "__pending") {
+            render_synthetic_badge(&key.0)?
+        } else {
+            extract_shell_icon_sprite(&key.0, is_dir)?
+        };
         if self.sprites.len() >= MAX_ICON_CACHE_ENTRIES {
             if let Some(evicted) = self.lru_order.pop_front() {
                 self.sprites.remove(&evicted);
@@ -316,5 +323,144 @@ fn top_down_bgra_bmi(width: i32, height: i32) -> BITMAPINFO {
             biClrImportant: 0,
         },
         bmiColors: Default::default(),
+    }
+}
+
+fn render_synthetic_badge(kind: &str) -> Option<Vec<u8>> {
+    let mut pixmap = Pixmap::new(ICON_SPRITE_SIZE, ICON_SPRITE_SIZE)?;
+    pixmap.fill(Color::TRANSPARENT);
+
+    let (fill_rgba, stroke_rgba) = match kind {
+        "__text" => ([0x2B, 0x46, 0x66, 255], [0x58, 0x8E, 0xC9, 255]),
+        "__url" => ([0x20, 0x4E, 0x59, 255], [0x4C, 0xA8, 0xBD, 255]),
+        _ => ([0x4A, 0x3E, 0x24, 255], [0xC4, 0xA0, 0x4C, 255]),
+    };
+
+    fill_badge_rounded_rect(&mut pixmap, 4.0, 4.0, 40.0, 40.0, 8.0, fill_rgba);
+    stroke_badge_rounded_rect(&mut pixmap, 4.0, 4.0, 40.0, 40.0, 8.0, 2.0, stroke_rgba);
+
+    match kind {
+        "__text" => {
+            let fg = [0xEB, 0xF3, 0xFF, 255];
+            fill_badge_rounded_rect(&mut pixmap, 12.0, 14.0, 24.0, 4.0, 2.0, fg);
+            fill_badge_rounded_rect(&mut pixmap, 12.0, 22.0, 24.0, 4.0, 2.0, fg);
+            fill_badge_rounded_rect(&mut pixmap, 12.0, 30.0, 16.0, 4.0, 2.0, fg);
+        }
+        "__url" => {
+            let fg = [0xD8, 0xF5, 0xFA, 255];
+            stroke_badge_rounded_rect(&mut pixmap, 10.0, 19.0, 12.0, 10.0, 5.0, 2.4, fg);
+            stroke_badge_rounded_rect(&mut pixmap, 26.0, 19.0, 12.0, 10.0, 5.0, 2.4, fg);
+            fill_badge_rounded_rect(&mut pixmap, 19.0, 22.8, 10.0, 2.4, 1.2, fg);
+        }
+        _ => {
+            let fg = [0xF3, 0xE4, 0xC0, 255];
+            fill_badge_rounded_rect(&mut pixmap, 11.0, 21.0, 6.0, 6.0, 3.0, fg);
+            fill_badge_rounded_rect(&mut pixmap, 21.0, 21.0, 6.0, 6.0, 3.0, fg);
+            fill_badge_rounded_rect(&mut pixmap, 31.0, 21.0, 6.0, 6.0, 3.0, fg);
+        }
+    }
+
+    Some(pixmap.take())
+}
+
+fn badge_rounded_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    if r <= 0.0 {
+        let mut pb = PathBuilder::new();
+        pb.push_rect(Rect::from_xywh(x, y, w, h)?);
+        return pb.finish();
+    }
+    let k = r * 0.552_284_8;
+    let x1 = x + w;
+    let y1 = y + h;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x1 - r, y);
+    pb.cubic_to(x1 - r + k, y, x1, y + r - k, x1, y + r);
+    pb.line_to(x1, y1 - r);
+    pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+    pb.line_to(x + r, y1);
+    pb.cubic_to(x + r - k, y1, x, y1 - r + k, x, y1 - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn fill_badge_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    rgba: [u8; 4],
+) {
+    let Some(path) = badge_rounded_path(x, y, w, h, radius) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_badge_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    stroke_w: f32,
+    rgba: [u8; 4],
+) {
+    let inset = stroke_w * 0.5;
+    let Some(path) = badge_rounded_path(
+        x + inset,
+        y + inset,
+        (w - stroke_w).max(0.0),
+        (h - stroke_w).max(0.0),
+        (radius - inset).max(0.0),
+    ) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    paint.anti_alias = true;
+    let stroke = Stroke {
+        width: stroke_w,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_cache_generates_synthetic_badges_without_shell_lookup() {
+        let mut cache = IconCache::new();
+        for key in ["__text", "__url", "__pending"] {
+            let sprite = cache
+                .get_or_load(key, false)
+                .unwrap_or_else(|| panic!("expected synthetic badge for {key}"));
+            assert_eq!(
+                sprite.len(),
+                (ICON_SPRITE_SIZE * ICON_SPRITE_SIZE * 4) as usize
+            );
+            assert!(sprite.iter().any(|&b| b != 0));
+        }
     }
 }

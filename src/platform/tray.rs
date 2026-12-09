@@ -27,6 +27,9 @@ pub const CMD_OPEN_SETTINGS: usize = 1004;
 pub const CMD_RELOAD_SETTINGS: usize = 1005;
 pub const CMD_OPEN_LOGS: usize = 1006;
 pub const CMD_EXIT: usize = 1007;
+pub const CMD_PASTE_CLIPBOARD: usize = 1008;
+pub const CMD_SHAKE_TOGGLE: usize = 1009;
+pub const CMD_CLEAR_TEMP_CACHE: usize = 1010;
 
 /// Manages the system tray icon, `TaskbarCreated` recovery, context menu, and balloons.
 pub struct TrayController {
@@ -74,7 +77,13 @@ impl TrayController {
         Self::show_warning_balloon_on_hwnd(self.hwnd, title, body);
     }
 
-    pub fn show_context_menu(hwnd: HWND, visible: bool, keep_open: bool, has_items: bool) {
+    pub fn show_context_menu(
+        hwnd: HWND,
+        visible: bool,
+        keep_open: bool,
+        shake_enabled: bool,
+        has_items: bool,
+    ) {
         // SAFETY: Standard Win32 popup tray menu sequence with SetForegroundWindow + WM_NULL.
         unsafe {
             let Ok(hmenu) = CreatePopupMenu() else {
@@ -91,12 +100,30 @@ impl TrayController {
             } else {
                 MF_STRING | MF_UNCHECKED
             };
+            let shake_flags = if shake_enabled {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
 
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_SHELF, toggle_label);
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_PASTE_CLIPBOARD,
+                w!("Add from Clipboard"),
+            );
             let _ = AppendMenuW(hmenu, keep_flags, CMD_KEEP_OPEN, w!("Keep-Open"));
+            let _ = AppendMenuW(hmenu, shake_flags, CMD_SHAKE_TOGGLE, w!("Shake to Show"));
             if has_items {
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_CLEAR_SHELF, w!("Clear Shelf"));
             }
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_CLEAR_TEMP_CACHE,
+                w!("Clear Temp Cache"),
+            );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_SETTINGS, w!("Open Settings"));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_RELOAD_SETTINGS, w!("Reload Settings"));

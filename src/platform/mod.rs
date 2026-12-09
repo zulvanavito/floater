@@ -1,8 +1,10 @@
 pub mod hotkey;
 pub mod lifecycle;
 pub mod metadata;
+pub mod mouse_hook;
 pub mod ole_drag;
 pub mod ole_drop;
+pub mod temp_drop;
 pub mod tray;
 pub mod window;
 
@@ -46,4 +48,9 @@ pub fn settings_file_path() -> PathBuf {
 /// Returns `%LOCALAPPDATA%\Floater\logs`.
 pub fn logs_dir_path() -> PathBuf {
     floater_data_dir().join("logs")
+}
+
+/// Returns `%LOCALAPPDATA%\Floater\TempDrop`.
+pub fn temp_drop_dir_path() -> PathBuf {
+    floater_data_dir().join("TempDrop")
 }

@@ -8,6 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use floater::core::settings::{HotkeyConfig, HotkeyModifier, ParsedHotkey};
 
 pub const HOTKEY_ID_TOGGLE: i32 = 1;
+pub const HOTKEY_ID_PASTE: i32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyError {
@@ -24,50 +25,58 @@ impl std::fmt::Display for HotkeyError {
     }
 }
 
-/// Owns global `RegisterHotKey` lifecycle and transactional `reload` recovery.
+/// Owns global `RegisterHotKey` lifecycles (`Toggle` + `Paste`) and transactional `reload` recovery.
 pub struct HotkeyManager {
     hwnd: HWND,
-    active_config: Option<HotkeyConfig>,
+    toggle_config: Option<HotkeyConfig>,
+    paste_config: Option<HotkeyConfig>,
 }
 
 impl HotkeyManager {
     pub fn new(hwnd: HWND) -> Self {
         Self {
             hwnd,
-            active_config: None,
+            toggle_config: None,
+            paste_config: None,
         }
     }
 
-    pub fn register(&mut self, cfg: &HotkeyConfig) -> Result<(), HotkeyError> {
+    pub fn register(&mut self, id: i32, cfg: &HotkeyConfig) -> Result<(), HotkeyError> {
         let parsed = cfg
             .validate_and_parse()
             .map_err(|err| HotkeyError::InvalidConfig(err.to_string()))?;
 
-        register_parsed(self.hwnd, &parsed, cfg)?;
-        self.active_config = Some(cfg.clone());
+        register_parsed(self.hwnd, id, &parsed, cfg)?;
+        *self.slot_mut(id) = Some(cfg.clone());
         Ok(())
     }
 
-    /// Validates `new_cfg`, swaps hotkey registration, and restores the prior working binding
-    /// if the new registration fails or collides (`ERROR_HOTKEY_ALREADY_REGISTERED`).
-    pub fn reload(&mut self, new_cfg: &HotkeyConfig) -> Result<(), HotkeyError> {
+    /// Validates `new_cfg`, swaps hotkey registration for `id`, and restores the prior working
+    /// binding if the new registration fails or collides (`ERROR_HOTKEY_ALREADY_REGISTERED`).
+    pub fn reload(&mut self, id: i32, new_cfg: &HotkeyConfig) -> Result<(), HotkeyError> {
         let parsed_new = new_cfg
             .validate_and_parse()
             .map_err(|err| HotkeyError::InvalidConfig(err.to_string()))?;
 
-        let prev = self.active_config.clone();
-        self.unregister();
+        if self.slot(id).as_ref() == Some(new_cfg) {
+            return Ok(());
+        }
 
-        match register_parsed(self.hwnd, &parsed_new, new_cfg) {
+        let prev = self.slot_mut(id).take();
+        if prev.is_some() {
+            unregister_hwnd_id(self.hwnd, id);
+        }
+
+        match register_parsed(self.hwnd, id, &parsed_new, new_cfg) {
             Ok(()) => {
-                self.active_config = Some(new_cfg.clone());
+                *self.slot_mut(id) = Some(new_cfg.clone());
                 Ok(())
             }
             Err(err) => {
                 if let Some(old_cfg) = prev {
                     if let Ok(parsed_old) = old_cfg.validate_and_parse() {
-                        if register_parsed(self.hwnd, &parsed_old, &old_cfg).is_ok() {
-                            self.active_config = Some(old_cfg);
+                        if register_parsed(self.hwnd, id, &parsed_old, &old_cfg).is_ok() {
+                            *self.slot_mut(id) = Some(old_cfg);
                         }
                     }
                 }
@@ -76,24 +85,46 @@ impl HotkeyManager {
         }
     }
 
-    pub fn unregister(&mut self) {
-        if self.active_config.take().is_some() {
-            // SAFETY: Unregisters hotkey ID owned by `self.hwnd`.
-            unsafe {
-                let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID_TOGGLE);
-            }
+    pub fn unregister_all(&mut self) {
+        if self.toggle_config.take().is_some() {
+            unregister_hwnd_id(self.hwnd, HOTKEY_ID_TOGGLE);
+        }
+        if self.paste_config.take().is_some() {
+            unregister_hwnd_id(self.hwnd, HOTKEY_ID_PASTE);
+        }
+    }
+
+    fn slot(&self, id: i32) -> &Option<HotkeyConfig> {
+        match id {
+            HOTKEY_ID_TOGGLE => &self.toggle_config,
+            _ => &self.paste_config,
+        }
+    }
+
+    fn slot_mut(&mut self, id: i32) -> &mut Option<HotkeyConfig> {
+        match id {
+            HOTKEY_ID_TOGGLE => &mut self.toggle_config,
+            _ => &mut self.paste_config,
         }
     }
 }
 
 impl Drop for HotkeyManager {
     fn drop(&mut self) {
-        self.unregister();
+        self.unregister_all();
+    }
+}
+
+fn unregister_hwnd_id(hwnd: HWND, id: i32) {
+    // SAFETY: Unregisters hotkey ID owned by `hwnd`.
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, id);
     }
 }
 
 fn register_parsed(
     hwnd: HWND,
+    id: i32,
     parsed: &ParsedHotkey,
     display_cfg: &HotkeyConfig,
 ) -> Result<(), HotkeyError> {
@@ -108,14 +139,7 @@ fn register_parsed(
     }
 
     // SAFETY: `hwnd` is a valid STA window handle created by AppWindow.
-    let res = unsafe {
-        RegisterHotKey(
-            hwnd,
-            HOTKEY_ID_TOGGLE,
-            HOT_KEY_MODIFIERS(mods.0),
-            parsed.vk_code,
-        )
-    };
+    let res = unsafe { RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods.0), parsed.vk_code) };
     if let Err(err) = res {
         if err.code() == HRESULT::from_win32(ERROR_HOTKEY_ALREADY_REGISTERED.0) {
             return Err(HotkeyError::Conflict(format!(

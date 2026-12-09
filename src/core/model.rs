@@ -12,7 +12,24 @@ pub const DUPLICATE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(500);
 /// Maximum UTF-16 code unit count for an ordinary non-prefixed Windows path (`MAX_PATH - 1`).
 pub const MAX_SHORT_PATH_UTF16_LEN: usize = 259;
 
-/// Single file or directory staged on the shelf.
+/// Preferred drag-out payload mode for a single staged text or URL item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextDragMode {
+    Text,
+    File,
+}
+
+/// Discriminates local path references, materialized temp files, virtual snippets, and pending jobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShelfItemKind {
+    LocalPath,
+    TempFile,
+    VirtualText { text: String, mode: TextDragMode },
+    VirtualUrl { url: String, mode: TextDragMode },
+    PendingImage { job_id: u64 },
+}
+
+/// Single file, folder, virtual snippet, or pending image staged on the shelf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShelfItem {
     pub display_name: String,
@@ -22,6 +39,7 @@ pub struct ShelfItem {
     pub size_bytes: Option<u64>,
     pub icon_key: (String, bool),
     pub highlight_until: Option<Instant>,
+    pub kind: ShelfItemKind,
 }
 
 /// Outcome of attempting to stage a single item into [`ShelfModel`].
@@ -107,12 +125,134 @@ impl ShelfModel {
         self.scroll_offset = 0;
     }
 
-    /// Retains only items for which `exists_fn` returns true, returning the number pruned.
+    /// Retains all virtual/pending items and only path-backed items (`LocalPath` / `TempFile`)
+    /// for which `exists_fn` returns true, returning the number pruned.
     pub fn prune_missing(&mut self, exists_fn: impl Fn(&Path) -> bool) -> usize {
         let before = self.items.len();
-        self.items.retain(|item| exists_fn(&item.raw_path));
+        self.items.retain(|item| match item.kind {
+            ShelfItemKind::LocalPath | ShelfItemKind::TempFile => exists_fn(&item.raw_path),
+            ShelfItemKind::VirtualText { .. }
+            | ShelfItemKind::VirtualUrl { .. }
+            | ShelfItemKind::PendingImage { .. } => true,
+        });
         self.clamp_scroll();
         before - self.items.len()
+    }
+
+    /// Returns true if any staged item is still waiting on background PNG encoding.
+    pub fn has_pending_items(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item.kind, ShelfItemKind::PendingImage { .. }))
+    }
+
+    /// Returns true when the shelf contains exactly one toggleable text or URL item.
+    pub fn is_single_toggleable(&self) -> bool {
+        self.items.len() == 1
+            && matches!(
+                self.items[0].kind,
+                ShelfItemKind::VirtualText { .. } | ShelfItemKind::VirtualUrl { .. }
+            )
+    }
+
+    /// Toggles `TextDragMode` between `Text` and `File` for a virtual text/URL item at `index`.
+    pub fn toggle_row_mode(&mut self, index: usize) -> bool {
+        let Some(item) = self.items.get_mut(index) else {
+            return false;
+        };
+        match &mut item.kind {
+            ShelfItemKind::VirtualText { mode, .. } | ShelfItemKind::VirtualUrl { mode, .. } => {
+                *mode = match *mode {
+                    TextDragMode::Text => TextDragMode::File,
+                    TextDragMode::File => TextDragMode::Text,
+                };
+                true
+            }
+            ShelfItemKind::LocalPath
+            | ShelfItemKind::TempFile
+            | ShelfItemKind::PendingImage { .. } => false,
+        }
+    }
+
+    /// Removes all `TempFile` and `PendingImage` items while preserving `LocalPath` and virtual items.
+    pub fn remove_temp_items(&mut self) -> usize {
+        let before = self.items.len();
+        self.items.retain(|item| {
+            !matches!(
+                item.kind,
+                ShelfItemKind::TempFile | ShelfItemKind::PendingImage { .. }
+            )
+        });
+        self.clamp_scroll();
+        before - self.items.len()
+    }
+
+    /// Returns paths of all active `TempFile` items currently pinned by the shelf.
+    pub fn active_temp_paths(&self) -> Vec<PathBuf> {
+        self.items
+            .iter()
+            .filter_map(|item| match item.kind {
+                ShelfItemKind::TempFile => Some(item.raw_path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Resolves a completed `PendingImage` job into a staged `TempFile` (or collapses duplicates).
+    pub fn resolve_pending_image(
+        &mut self,
+        job_id: u64,
+        path: PathBuf,
+        size_bytes: u64,
+        normalized_key: String,
+    ) -> bool {
+        let Some(idx) = self.items.iter().position(
+            |item| matches!(item.kind, ShelfItemKind::PendingImage { job_id: id } if id == job_id),
+        ) else {
+            return false;
+        };
+
+        let lookup = normalized_key.to_lowercase();
+        let duplicate_exists = self
+            .items
+            .iter()
+            .enumerate()
+            .any(|(i, existing)| i != idx && existing.normalized_key == lookup);
+        if duplicate_exists {
+            self.items.remove(idx);
+            self.clamp_scroll();
+            return true;
+        }
+
+        let display_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let item = &mut self.items[idx];
+        item.kind = ShelfItemKind::TempFile;
+        if let Some(name) = display_name {
+            item.display_name = name;
+        }
+        item.raw_path = path;
+        item.normalized_key = lookup;
+        item.is_dir = false;
+        item.size_bytes = Some(size_bytes);
+        item.icon_key = ("png".to_string(), false);
+        true
+    }
+
+    /// Removes a failed `PendingImage` job row from the shelf, returning true if one was present.
+    pub fn fail_pending_image(&mut self, job_id: u64) -> bool {
+        let Some(idx) = self.items.iter().position(
+            |item| matches!(item.kind, ShelfItemKind::PendingImage { job_id: id } if id == job_id),
+        ) else {
+            return false;
+        };
+        self.items.remove(idx);
+        self.clamp_scroll();
+        true
     }
 
     /// Clamps `scroll_offset` to the valid range for the current item count.
@@ -187,6 +327,45 @@ pub fn strip_extended_prefix_if_short(path: &str) -> &str {
         stripped
     } else {
         path
+    }
+}
+
+/// Computes deterministic 64-bit FNV-1a content hash for non-file deduplication and naming.
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Builds canonical deduplication key for clipboard/dragged plain text.
+pub fn normalized_text_key(text: &str) -> String {
+    format!("text:{:016x}", fnv1a_64(text.as_bytes()))
+}
+
+/// Builds canonical deduplication key for clipboard/dragged URLs.
+pub fn normalized_url_key(url: &str) -> String {
+    format!("url:{:016x}", fnv1a_64(url.as_bytes()))
+}
+
+/// Builds canonical deduplication key for decoded/temp images from a 64-bit content hash.
+pub fn normalized_image_key(hash: u64) -> String {
+    format!("img:{hash:016x}")
+}
+
+/// Returns the deterministic `TempDrop` filename (`snippet-<hash>.txt` or `link-<hash>.url`)
+/// for a virtual text or URL item.
+pub fn temp_filename_for_item(kind: &ShelfItemKind) -> Option<String> {
+    match kind {
+        ShelfItemKind::VirtualText { text, .. } => {
+            Some(format!("snippet-{:016x}.txt", fnv1a_64(text.as_bytes())))
+        }
+        ShelfItemKind::VirtualUrl { url, .. } => {
+            Some(format!("link-{:016x}.url", fnv1a_64(url.as_bytes())))
+        }
+        _ => None,
     }
 }
 

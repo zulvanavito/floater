@@ -124,6 +124,7 @@ version = "0.1.0"
 dependencies = [
  "embed-resource",
  "fontdue",
+ "png",
  "serde",
  "serde_json",
  "tiny-skia",

@@ -19,7 +19,7 @@ use crate::render::icons::IconCache;
 use crate::render::surface::CpuSurface;
 use crate::render::text::{FontRenderer, FONT_SIZE_FILENAME, FONT_SIZE_UI};
 use floater::core::layout::{LayoutEngine, PointI, RectF, SizeI, CORNER_RADIUS, OUTER_PADDING};
-use floater::core::model::{format_size_bytes, ShelfItem};
+use floater::core::model::{format_size_bytes, ShelfItem, ShelfItemKind, TextDragMode};
 
 // Locked sRGB palette matching docs/designs/floater-v1.md.
 const COLOR_CARD_BG: [u8; 4] = [0x1E, 0x1E, 0x22, 245];
@@ -239,6 +239,11 @@ impl Renderer {
             );
         }
 
+        let paste_rect = LayoutEngine::paste_btn_rect(state.dpi);
+        fill_rounded_rect(pixmap, paste_rect, btn_radius, COLOR_BTN_IDLE);
+        self.font
+            .draw_text_centered(pixmap, "Paste", paste_rect, ui_px, COLOR_TEXT_PRIMARY);
+
         let clear_rect = LayoutEngine::clear_all_btn_rect(state.dpi);
         fill_rounded_rect(pixmap, clear_rect, btn_radius, COLOR_BTN_IDLE);
         self.font
@@ -263,13 +268,19 @@ impl Renderer {
             let body = LayoutEngine::list_body_rect(0, state.dpi);
             self.font.draw_text_centered(
                 pixmap,
-                "Drop files here",
+                "Drop files or Paste",
                 body,
                 ui_px,
                 COLOR_TEXT_SECONDARY,
             );
             return;
         }
+
+        let single_toggleable = state.items.len() == 1
+            && matches!(
+                state.items[0].kind,
+                ShelfItemKind::VirtualText { .. } | ShelfItemKind::VirtualUrl { .. }
+            );
 
         let visible = LayoutEngine::visible_row_range(state.scroll_offset, state.items.len());
         for (vis_idx, abs_idx) in visible.enumerate() {
@@ -283,21 +294,63 @@ impl Renderer {
             self.icons
                 .draw_icon(pixmap, &item.icon_key.0, item.icon_key.1, icon_rect);
 
-            let text_rect = LayoutEngine::row_text_rect(vis_idx, state.dpi);
-            let truncated =
-                self.font
-                    .truncate_with_ellipsis(&item.display_name, fn_px, text_rect.w);
+            let text_rect =
+                LayoutEngine::row_text_rect_for_row(vis_idx, single_toggleable, state.dpi);
+            let is_pending = matches!(item.kind, ShelfItemKind::PendingImage { .. });
+            let (raw_label, label_color) = if is_pending {
+                ("Preparing...", COLOR_TEXT_SECONDARY)
+            } else {
+                (item.display_name.as_str(), COLOR_TEXT_PRIMARY)
+            };
+            let truncated = self
+                .font
+                .truncate_with_ellipsis(raw_label, fn_px, text_rect.w);
             self.font.draw_text(
                 pixmap,
                 &truncated,
                 text_rect.x,
                 text_rect.y + text_rect.h * 0.5 + fn_px * 0.34,
                 fn_px,
-                COLOR_TEXT_PRIMARY,
+                label_color,
             );
 
-            let size_rect = LayoutEngine::row_size_rect(vis_idx, state.dpi);
-            let size_label = format_size_bytes(item.is_dir, item.size_bytes);
+            if single_toggleable && abs_idx == 0 {
+                let mode = match item.kind {
+                    ShelfItemKind::VirtualText { mode, .. }
+                    | ShelfItemKind::VirtualUrl { mode, .. } => Some(mode),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    let chip_rect = LayoutEngine::row_mode_toggle_rect(vis_idx, state.dpi);
+                    let (chip_bg, chip_border, chip_label) = match mode {
+                        TextDragMode::Text => (COLOR_BTN_IDLE, COLOR_BORDER_IDLE, "Text"),
+                        TextDragMode::File => (COLOR_BTN_PIN_ACTIVE, COLOR_BORDER_HOVER, "File"),
+                    };
+                    fill_rounded_rect(pixmap, chip_rect, btn_radius, chip_bg);
+                    stroke_rounded_rect(
+                        pixmap,
+                        chip_rect,
+                        btn_radius,
+                        (1.0 * scale).max(1.0),
+                        chip_border,
+                    );
+                    self.font.draw_text_centered(
+                        pixmap,
+                        chip_label,
+                        chip_rect,
+                        ui_px,
+                        COLOR_TEXT_PRIMARY,
+                    );
+                }
+            }
+
+            let size_rect =
+                LayoutEngine::row_size_rect_for_row(vis_idx, single_toggleable, state.dpi);
+            let size_label = if is_pending {
+                "—".to_string()
+            } else {
+                format_size_bytes(item.is_dir, item.size_bytes)
+            };
             self.font.draw_text_right_aligned(
                 pixmap,
                 &size_label,

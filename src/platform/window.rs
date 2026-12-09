@@ -1,9 +1,10 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -27,35 +28,52 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::ComObject;
 
 use floater::core::layout::{LayoutEngine, PointI, WorkArea, WHEEL_DELTA};
-use floater::core::model::{DropResult, ShelfItem, ShelfModel, MAX_STAGED_ITEMS};
+use floater::core::model::{
+    fnv1a_64, normalized_image_key, normalized_text_key, normalized_url_key,
+    temp_filename_for_item, DropResult, ShelfItem, ShelfItemKind, ShelfModel, TextDragMode,
+    MAX_STAGED_ITEMS,
+};
 use floater::core::settings::{SaveOutcome, SettingsError, SettingsV1, WindowPosition};
 use floater::core::state::{DeferredCmd, OutgoingDragGuard};
 
-use crate::platform::hotkey::HotkeyManager;
+use crate::platform::hotkey::{HotkeyManager, HOTKEY_ID_PASTE, HOTKEY_ID_TOGGLE};
 use crate::platform::lifecycle::{
-    log_error, log_warn, trim_working_set, WAKE_MESSAGE_NAME, WINDOW_CLASS_NAME,
+    log_error, log_info, log_warn, trim_working_set, WAKE_MESSAGE_NAME, WINDOW_CLASS_NAME,
 };
 use crate::platform::metadata::{
     is_local_fixed_path, normalize_path, path_exists_no_hydrate, paths_equal_ci,
     query_file_metadata, MetadataWorker, WorkerResult,
 };
-use crate::platform::ole_drag::{start_shelf_drag, DragOutcome};
-use crate::platform::ole_drop::OleDropTarget;
-use crate::platform::tray::{
-    TrayController, CMD_CLEAR_SHELF, CMD_EXIT, CMD_KEEP_OPEN, CMD_OPEN_LOGS, CMD_OPEN_SETTINGS,
-    CMD_RELOAD_SETTINGS, CMD_TOGGLE_SHELF,
+use crate::platform::mouse_hook::{
+    foreground_exe_lowercase, is_fullscreen_app_active, MouseHookThread,
 };
-use crate::platform::{logs_dir_path, settings_file_path, to_wide_null};
+use crate::platform::ole_drag::{start_shelf_drag, DragOutcome, OutboundDragPayload};
+use crate::platform::ole_drop::{read_clipboard_payload, InboundPayload, OleDropTarget};
+use crate::platform::temp_drop::{
+    validate_dib_bytes, write_raw_png, write_temp_text, write_temp_url, write_virtual_file,
+    TempDropWorker, TempJobOutcome,
+};
+use crate::platform::tray::{
+    TrayController, CMD_CLEAR_SHELF, CMD_CLEAR_TEMP_CACHE, CMD_EXIT, CMD_KEEP_OPEN, CMD_OPEN_LOGS,
+    CMD_OPEN_SETTINGS, CMD_PASTE_CLIPBOARD, CMD_RELOAD_SETTINGS, CMD_SHAKE_TOGGLE,
+    CMD_TOGGLE_SHELF,
+};
+use crate::platform::{logs_dir_path, settings_file_path, temp_drop_dir_path, to_wide_null};
 use crate::render::{PaintState, Renderer};
 
 const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_APP_METADATA_DONE: u32 = WM_APP + 2;
 const WM_APP_PRUNE_DONE: u32 = WM_APP + 3;
+const WM_APP_TEMP_READY: u32 = WM_APP + 4;
+const WM_APP_SHAKE_TRIGGER: u32 = WM_APP + 5;
 
 const TIMER_HIGHLIGHT_EXPIRY: usize = 1;
 const TIMER_PRUNE_DELAY: usize = 2;
+const TIMER_TEMP_SWEEP: usize = 3;
 const HIGHLIGHT_TIMER_MS: u32 = 100;
 const PRUNE_DELAY_MS: u32 = 300;
+const TEMP_SWEEP_INTERVAL_MS: u32 = 3_600_000;
+const SHAKE_SUPPRESS_LOG_THROTTLE: Duration = Duration::from_secs(5);
 
 /// Pure in-memory mutable STA UI state; never borrowed across synchronous Win32/COM calls.
 pub struct AppState {
@@ -72,6 +90,10 @@ pub struct AppState {
     pub tray: Option<TrayController>,
     pub hotkey: Option<HotkeyManager>,
     pub worker: Option<MetadataWorker>,
+    pub temp_worker: Option<TempDropWorker>,
+    pub mouse_hook: Option<MouseHookThread>,
+    pub next_temp_job_id: u64,
+    pub last_shake_suppress_log: Option<Instant>,
 }
 
 /// Shared STA window context decoupling immutable window metadata, `AppState`, and `Renderer`
@@ -82,6 +104,7 @@ pub struct AppContext {
     pub taskbar_created_msg: u32,
     pub settings_path: PathBuf,
     pub logs_dir: PathBuf,
+    pub temp_dir: PathBuf,
     pub state: RefCell<AppState>,
     pub renderer: RefCell<Renderer>,
     pub repaint_queued: Cell<bool>,
@@ -157,12 +180,14 @@ impl AppWindow {
             unsafe { RegisterWindowMessageW(PCWSTR(to_wide_null(WAKE_MESSAGE_NAME).as_ptr())) };
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
+        let temp_dir = temp_drop_dir_path();
         let ctx = Rc::new(AppContext {
             hwnd,
             wake_msg,
             taskbar_created_msg,
             settings_path: settings_file_path(),
             logs_dir: logs_dir_path(),
+            temp_dir: temp_dir.clone(),
             state: RefCell::new(AppState {
                 model: ShelfModel::new(),
                 guard: OutgoingDragGuard::new(),
@@ -177,6 +202,10 @@ impl AppWindow {
                 tray: None,
                 hotkey: None,
                 worker: None,
+                temp_worker: None,
+                mouse_hook: None,
+                next_temp_job_id: 1,
+                last_shake_suppress_log: None,
             }),
             renderer: RefCell::new(Renderer::new()),
             repaint_queued: Cell::new(false),
@@ -199,24 +228,48 @@ impl AppWindow {
 
         let tray = TrayController::new(hwnd, WM_APP_TRAY_CALLBACK)?;
         if let Some(err) = startup_warning {
-            let msg = format!("Using default hotkey because settings.json is invalid: {err}");
+            let msg = format!("Using default settings because settings.json is invalid: {err}");
             log_warn(&msg);
             tray.show_warning_balloon("Floater Settings Warning", &msg);
         }
 
         let mut hotkey = HotkeyManager::new(hwnd);
-        if let Err(err) = hotkey.register(&initial_settings.hotkey) {
+        if let Err(err) = hotkey.register(HOTKEY_ID_TOGGLE, &initial_settings.hotkey) {
             let msg = err.to_string();
             log_warn(&msg);
             tray.show_warning_balloon("Floater Hotkey Conflict", &msg);
         }
+        if let Err(err) = hotkey.register(HOTKEY_ID_PASTE, &initial_settings.paste_hotkey) {
+            let msg = err.to_string();
+            log_warn(&msg);
+            tray.show_warning_balloon("Floater Paste Hotkey Conflict", &msg);
+        }
 
         let worker = MetadataWorker::spawn(hwnd, WM_APP_METADATA_DONE, WM_APP_PRUNE_DONE);
+        let temp_worker = TempDropWorker::spawn(hwnd, WM_APP_TEMP_READY, temp_dir);
+        temp_worker.enqueue_sweep(HashSet::new());
+        arm_timer(hwnd, TIMER_TEMP_SWEEP, TEMP_SWEEP_INTERVAL_MS);
+
+        let mouse_hook = if initial_settings.shake_enabled {
+            match MouseHookThread::spawn(hwnd, WM_APP_SHAKE_TRIGGER) {
+                Ok(hook) => Some(hook),
+                Err(err) => {
+                    log_warn(&err);
+                    tray.show_warning_balloon("Floater Shake Warning", &err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         {
             let mut st = ctx.state.borrow_mut();
             st.tray = Some(tray);
             st.hotkey = Some(hotkey);
             st.worker = Some(worker);
+            st.temp_worker = Some(temp_worker);
+            st.mouse_hook = mouse_hook;
         }
 
         trim_working_set();
@@ -232,6 +285,8 @@ impl AppWindow {
             self.hwnd = HWND::default();
         }
         let mut st = self.ctx.state.borrow_mut();
+        st.mouse_hook = None;
+        st.temp_worker = None;
         st.worker = None;
         st.hotkey = None;
         st.tray = None;
@@ -277,62 +332,268 @@ pub fn set_drop_hover(ctx: &Rc<AppContext>, hover: bool) {
     }
 }
 
-pub fn handle_inbound_drop(ctx: &Rc<AppContext>, raw_paths: Vec<PathBuf>) {
+pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> bool {
+    let mut staged_or_dup = false;
     let mut overflowed = false;
     let mut has_highlight = false;
+    let mut error_notice: Option<(&'static str, String)> = None;
     let now = Instant::now();
 
     let visible = {
         let mut st = ctx.state.borrow_mut();
         let epoch = st.guard.clear_epoch;
-        let mut remote_jobs: Vec<(PathBuf, String, u64)> = Vec::new();
 
-        for raw in raw_paths {
-            let normalized = normalize_path(&raw);
-            let display_name = normalized
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| normalized.to_string_lossy().into_owned());
-            let norm_key = normalized.to_string_lossy().to_lowercase();
-            let ext = normalized
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase();
+        match payload {
+            InboundPayload::Paths(raw_paths) => {
+                let mut remote_jobs: Vec<(PathBuf, String, u64)> = Vec::new();
 
-            let (is_dir, size_bytes) = if is_local_fixed_path(&normalized) {
-                query_file_metadata(&normalized).unwrap_or((false, None))
-            } else {
-                remote_jobs.push((normalized.clone(), norm_key.clone(), epoch));
-                (false, None)
-            };
+                for raw in raw_paths {
+                    let normalized = normalize_path(&raw);
+                    let display_name = normalized
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| normalized.to_string_lossy().into_owned());
+                    let norm_key = normalized.to_string_lossy().to_lowercase();
+                    let ext = normalized
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
 
-            let item = ShelfItem {
-                display_name,
-                raw_path: normalized,
-                normalized_key: norm_key,
-                is_dir,
-                size_bytes,
-                icon_key: (ext, is_dir),
-                highlight_until: None,
-            };
+                    let (is_dir, size_bytes) = if is_local_fixed_path(&normalized) {
+                        query_file_metadata(&normalized).unwrap_or((false, None))
+                    } else {
+                        remote_jobs.push((normalized.clone(), norm_key.clone(), epoch));
+                        (false, None)
+                    };
 
-            match st.model.add_item(item, now) {
-                DropResult::Added(_) => {}
-                DropResult::Duplicate(_) => {
-                    has_highlight = true;
+                    let item = ShelfItem {
+                        display_name,
+                        raw_path: normalized,
+                        normalized_key: norm_key,
+                        is_dir,
+                        size_bytes,
+                        icon_key: (ext, is_dir),
+                        highlight_until: None,
+                        kind: ShelfItemKind::LocalPath,
+                    };
+
+                    match st.model.add_item(item, now) {
+                        DropResult::Added(_) => {
+                            staged_or_dup = true;
+                        }
+                        DropResult::Duplicate(_) => {
+                            staged_or_dup = true;
+                            has_highlight = true;
+                        }
+                        DropResult::LimitReached => {
+                            overflowed = true;
+                            break;
+                        }
+                    }
                 }
-                DropResult::LimitReached => {
-                    overflowed = true;
-                    break;
+
+                if let Some(worker) = st.worker.as_ref() {
+                    for (path, key, job_epoch) in remote_jobs {
+                        worker.enqueue_remote_query(path, key, job_epoch);
+                    }
                 }
             }
-        }
+            InboundPayload::RawPng(png_bytes) => {
+                let content_hash = fnv1a_64(&png_bytes);
+                let norm_key = normalized_image_key(content_hash);
+                if st
+                    .model
+                    .items()
+                    .iter()
+                    .any(|item| item.normalized_key == norm_key)
+                {
+                    let dup_stub = ShelfItem {
+                        display_name: format!("image-{content_hash:016x}.png"),
+                        raw_path: PathBuf::new(),
+                        normalized_key: norm_key,
+                        is_dir: false,
+                        size_bytes: None,
+                        icon_key: ("png".to_string(), false),
+                        highlight_until: None,
+                        kind: ShelfItemKind::TempFile,
+                    };
+                    if matches!(st.model.add_item(dup_stub, now), DropResult::Duplicate(_)) {
+                        staged_or_dup = true;
+                        has_highlight = true;
+                    }
+                } else {
+                    match write_raw_png(&ctx.temp_dir, &png_bytes) {
+                        Ok((path, size_bytes, _)) => {
+                            let display_name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("image.png")
+                                .to_string();
+                            let item = ShelfItem {
+                                display_name,
+                                raw_path: path,
+                                normalized_key: norm_key,
+                                is_dir: false,
+                                size_bytes: Some(size_bytes),
+                                icon_key: ("png".to_string(), false),
+                                highlight_until: None,
+                                kind: ShelfItemKind::TempFile,
+                            };
+                            match st.model.add_item(item, now) {
+                                DropResult::Added(_) => staged_or_dup = true,
+                                DropResult::Duplicate(_) => {
+                                    staged_or_dup = true;
+                                    has_highlight = true;
+                                }
+                                DropResult::LimitReached => overflowed = true,
+                            }
+                        }
+                        Err(err) => {
+                            log_warn(&format!("Failed writing raw PNG to TempDrop: {err}"));
+                            error_notice = Some(("Floater Image Error", err));
+                        }
+                    }
+                }
+            }
+            InboundPayload::RawDib(dib_bytes) => match validate_dib_bytes(&dib_bytes) {
+                Ok(_) => {
+                    let content_hash = fnv1a_64(&dib_bytes);
+                    let norm_key = normalized_image_key(content_hash);
+                    let job_id = st.next_temp_job_id;
+                    st.next_temp_job_id = st.next_temp_job_id.wrapping_add(1);
 
-        if let Some(worker) = st.worker.as_ref() {
-            for (path, key, job_epoch) in remote_jobs {
-                worker.enqueue_remote_query(path, key, job_epoch);
+                    let item = ShelfItem {
+                        display_name: "Clipboard Image".to_string(),
+                        raw_path: PathBuf::new(),
+                        normalized_key: norm_key,
+                        is_dir: false,
+                        size_bytes: None,
+                        icon_key: ("__pending".to_string(), false),
+                        highlight_until: None,
+                        kind: ShelfItemKind::PendingImage { job_id },
+                    };
+
+                    match st.model.add_item(item, now) {
+                        DropResult::Added(_) => {
+                            staged_or_dup = true;
+                            if let Some(worker) = st.temp_worker.as_ref() {
+                                worker.enqueue_encode_dib(job_id, epoch, content_hash, dib_bytes);
+                            }
+                        }
+                        DropResult::Duplicate(_) => {
+                            staged_or_dup = true;
+                            has_highlight = true;
+                        }
+                        DropResult::LimitReached => {
+                            overflowed = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    log_warn(&format!("Rejected inbound DIB image: {err}"));
+                    error_notice = Some(("Floater Image Error", err));
+                }
+            },
+            InboundPayload::VirtualFiles(files) => {
+                for (raw_name, bytes) in files {
+                    match write_virtual_file(&ctx.temp_dir, &raw_name, &bytes) {
+                        Ok((path, size_bytes, _)) => {
+                            let display_name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("attachment")
+                                .to_string();
+                            let norm_key = path.to_string_lossy().to_lowercase();
+                            let ext = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            let item = ShelfItem {
+                                display_name,
+                                raw_path: path,
+                                normalized_key: norm_key,
+                                is_dir: false,
+                                size_bytes: Some(size_bytes),
+                                icon_key: (ext, false),
+                                highlight_until: None,
+                                kind: ShelfItemKind::TempFile,
+                            };
+                            match st.model.add_item(item, now) {
+                                DropResult::Added(_) => staged_or_dup = true,
+                                DropResult::Duplicate(_) => {
+                                    staged_or_dup = true;
+                                    has_highlight = true;
+                                }
+                                DropResult::LimitReached => {
+                                    overflowed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log_warn(&format!("Skipped virtual attachment '{raw_name}': {err}"));
+                            error_notice = Some(("Floater Attachment Skipped", err));
+                        }
+                    }
+                }
+            }
+            InboundPayload::Url(url) => {
+                let norm_key = normalized_url_key(&url);
+                let item = ShelfItem {
+                    display_name: url.clone(),
+                    raw_path: PathBuf::new(),
+                    normalized_key: norm_key,
+                    is_dir: false,
+                    size_bytes: Some(url.len() as u64),
+                    icon_key: ("__url".to_string(), false),
+                    highlight_until: None,
+                    kind: ShelfItemKind::VirtualUrl {
+                        url,
+                        mode: TextDragMode::Text,
+                    },
+                };
+                match st.model.add_item(item, now) {
+                    DropResult::Added(_) => staged_or_dup = true,
+                    DropResult::Duplicate(_) => {
+                        staged_or_dup = true;
+                        has_highlight = true;
+                    }
+                    DropResult::LimitReached => overflowed = true,
+                }
+            }
+            InboundPayload::Text(text) => {
+                let compact_preview = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let display_name = if compact_preview.is_empty() {
+                    "Text snippet".to_string()
+                } else {
+                    compact_preview
+                };
+                let norm_key = normalized_text_key(&text);
+                let size_bytes = Some(text.len() as u64);
+                let item = ShelfItem {
+                    display_name,
+                    raw_path: PathBuf::new(),
+                    normalized_key: norm_key,
+                    is_dir: false,
+                    size_bytes,
+                    icon_key: ("__text".to_string(), false),
+                    highlight_until: None,
+                    kind: ShelfItemKind::VirtualText {
+                        text,
+                        mode: TextDragMode::Text,
+                    },
+                };
+                match st.model.add_item(item, now) {
+                    DropResult::Added(_) => staged_or_dup = true,
+                    DropResult::Duplicate(_) => {
+                        staged_or_dup = true;
+                        has_highlight = true;
+                    }
+                    DropResult::LimitReached => overflowed = true,
+                }
             }
         }
 
@@ -343,19 +604,23 @@ pub fn handle_inbound_drop(ctx: &Rc<AppContext>, raw_paths: Vec<PathBuf>) {
         TrayController::show_warning_balloon_on_hwnd(
             ctx.hwnd,
             "Floater Shelf Full",
-            &format!("Maximum {MAX_STAGED_ITEMS} staged items reached; extra files skipped."),
+            &format!("Maximum {MAX_STAGED_ITEMS} staged items reached; extra items skipped."),
         );
+    } else if let Some((title, body)) = error_notice {
+        TrayController::show_warning_balloon_on_hwnd(ctx.hwnd, title, &body);
     }
 
-    ctx.renderer.borrow_mut().mark_dirty();
-
-    if has_highlight {
-        arm_timer(ctx.hwnd, TIMER_HIGHLIGHT_EXPIRY, HIGHLIGHT_TIMER_MS);
+    if staged_or_dup {
+        ctx.renderer.borrow_mut().mark_dirty();
+        if has_highlight {
+            arm_timer(ctx.hwnd, TIMER_HIGHLIGHT_EXPIRY, HIGHLIGHT_TIMER_MS);
+        }
+        if visible {
+            resize_and_paint_visible(ctx);
+        }
     }
 
-    if visible {
-        resize_and_paint_visible(ctx);
-    }
+    staged_or_dup
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -435,7 +700,10 @@ fn dispatch_message(
             Some(LRESULT(0))
         }
         WM_HOTKEY => {
-            enqueue_command(ctx, DeferredCmd::ShowAtCursor);
+            match wparam.0 as i32 {
+                HOTKEY_ID_PASTE => enqueue_command(ctx, DeferredCmd::PasteFromClipboard),
+                _ => enqueue_command(ctx, DeferredCmd::ShowAtCursor),
+            }
             Some(LRESULT(0))
         }
         WM_TIMER => {
@@ -444,6 +712,14 @@ fn dispatch_message(
         }
         WM_APP_METADATA_DONE | WM_APP_PRUNE_DONE => {
             handle_worker_results(ctx);
+            Some(LRESULT(0))
+        }
+        WM_APP_TEMP_READY => {
+            handle_temp_worker_outcomes(ctx);
+            Some(LRESULT(0))
+        }
+        WM_APP_SHAKE_TRIGGER => {
+            handle_shake_trigger(ctx);
             Some(LRESULT(0))
         }
         WM_DPICHANGED => {
@@ -472,7 +748,14 @@ fn handle_left_button_down(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
 
     let target = {
         let st = ctx.state.borrow();
-        LayoutEngine::hit_test(x, y, st.model.scroll_offset(), st.model.len(), st.dpi)
+        LayoutEngine::hit_test(
+            x,
+            y,
+            st.model.scroll_offset(),
+            st.model.len(),
+            st.model.is_single_toggleable(),
+            st.dpi,
+        )
     };
 
     match target {
@@ -496,6 +779,9 @@ fn handle_left_button_down(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
         floater::core::layout::HitTarget::KeepOpenBtn => {
             toggle_keep_open(ctx);
         }
+        floater::core::layout::HitTarget::PasteBtn => {
+            enqueue_command(ctx, DeferredCmd::PasteFromClipboard);
+        }
         floater::core::layout::HitTarget::ClearAllBtn => {
             enqueue_command(ctx, DeferredCmd::ClearAll);
         }
@@ -513,6 +799,18 @@ fn handle_left_button_down(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
             ctx.renderer.borrow_mut().mark_dirty();
             if visible {
                 resize_and_paint_visible(ctx);
+            }
+        }
+        floater::core::layout::HitTarget::RowModeToggle(abs_idx) => {
+            let (toggled, visible) = {
+                let mut st = ctx.state.borrow_mut();
+                (st.model.toggle_row_mode(abs_idx), st.guard.visible)
+            };
+            if toggled {
+                ctx.renderer.borrow_mut().mark_dirty();
+                if visible {
+                    repaint_if_visible(ctx);
+                }
             }
         }
         floater::core::layout::HitTarget::ListBody => {
@@ -569,9 +867,18 @@ fn handle_capture_changed(ctx: &Rc<AppContext>) {
             return;
         }
         st.header_dragging = false;
-        (st.settings.keep_open, st.settings.last_position)
+        (
+            st.settings.keep_open,
+            st.settings.shake_enabled,
+            st.settings.last_position,
+        )
     };
-    persist_ui_state(&ctx.settings_path, commit_args.0, commit_args.1);
+    persist_ui_and_shake_state(
+        &ctx.settings_path,
+        commit_args.0,
+        commit_args.1,
+        commit_args.2,
+    );
 }
 
 fn handle_mouse_wheel(ctx: &Rc<AppContext>, wparam: WPARAM) {
@@ -604,12 +911,26 @@ fn handle_mouse_wheel(ctx: &Rc<AppContext>, wparam: WPARAM) {
 }
 
 fn start_list_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
-    {
+    let pending_blocked = {
         let mut st = ctx.state.borrow_mut();
         if st.model.is_empty() || st.guard.is_dragging_out {
             return;
         }
-        st.guard.begin_outgoing_drag();
+        if st.model.has_pending_items() {
+            true
+        } else {
+            st.guard.begin_outgoing_drag();
+            false
+        }
+    };
+    if pending_blocked {
+        log_info("Blocked drag-out while clipboard/dropped image is still preparing");
+        TrayController::show_warning_balloon_on_hwnd(
+            hwnd,
+            "Floater Preparing Image",
+            "Please wait until image encoding finishes before dragging.",
+        );
+        return;
     }
 
     let mut screen_pt = POINT::default();
@@ -627,7 +948,7 @@ fn start_list_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
 
     flush_local_prune_if_needed(ctx);
 
-    let (items_snapshot, paths, dpi) = {
+    let prepared = {
         let mut st = ctx.state.borrow_mut();
         if st.model.is_empty() {
             let deferred = st.guard.end_outgoing_drag();
@@ -635,13 +956,23 @@ fn start_list_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
             run_deferred_commands(ctx, deferred);
             return;
         }
-        let items = st.model.items().to_vec();
-        let paths: Arc<[PathBuf]> = items
-            .iter()
-            .map(|i| i.raw_path.clone())
-            .collect::<Vec<_>>()
-            .into();
-        (items, paths, st.dpi)
+        prepare_outbound_payload(&mut st.model, &ctx.temp_dir).map(|payload| {
+            let items = st.model.items().to_vec();
+            (items, payload, st.dpi)
+        })
+    };
+
+    let (items_snapshot, payload, dpi) = match prepared {
+        Ok(res) => res,
+        Err(err) => {
+            log_error(&format!(
+                "Failed materializing virtual item for drag: {err}"
+            ));
+            TrayController::show_warning_balloon_on_hwnd(hwnd, "Floater TempDrop Error", &err);
+            let deferred = ctx.state.borrow_mut().guard.end_outgoing_drag();
+            run_deferred_commands(ctx, deferred);
+            return;
+        }
     };
 
     let preview = ctx
@@ -654,7 +985,7 @@ fn start_list_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
         return;
     };
 
-    let outcome = match start_shelf_drag(hwnd, paths, drag_image) {
+    let outcome = match start_shelf_drag(hwnd, payload, drag_image) {
         Ok(res) => res,
         Err(err) => {
             log_error(&format!("start_shelf_drag failed: {err}"));
@@ -730,11 +1061,19 @@ fn handle_timer(ctx: &Rc<AppContext>, hwnd: HWND, timer_id: usize) {
                 .model
                 .items()
                 .iter()
+                .filter(|i| matches!(i.kind, ShelfItemKind::LocalPath | ShelfItemKind::TempFile))
                 .map(|i| (i.normalized_key.clone(), i.raw_path.clone()))
                 .collect();
             let epoch = st.guard.clear_epoch;
             if let Some(worker) = st.worker.as_ref() {
                 worker.enqueue_prune(entries, epoch);
+            }
+        }
+        TIMER_TEMP_SWEEP => {
+            let st = ctx.state.borrow();
+            let pinned = collect_pinned_temp_paths(&st.model, &ctx.temp_dir);
+            if let Some(worker) = st.temp_worker.as_ref() {
+                worker.enqueue_sweep(pinned);
             }
         }
         _ => {}
@@ -860,12 +1199,19 @@ fn handle_tray_callback(ctx: &Rc<AppContext>, lparam: LPARAM) {
                     (
                         st.guard.visible,
                         st.settings.keep_open,
+                        st.settings.shake_enabled,
                         !st.model.is_empty(),
                     )
                 })
             };
-            if let Some((visible, keep_open, has_items)) = menu_info {
-                TrayController::show_context_menu(ctx.hwnd, visible, keep_open, has_items);
+            if let Some((visible, keep_open, shake_enabled, has_items)) = menu_info {
+                TrayController::show_context_menu(
+                    ctx.hwnd,
+                    visible,
+                    keep_open,
+                    shake_enabled,
+                    has_items,
+                );
             }
         }
         _ => {}
@@ -875,8 +1221,11 @@ fn handle_tray_callback(ctx: &Rc<AppContext>, lparam: LPARAM) {
 fn handle_menu_command(ctx: &Rc<AppContext>, hwnd: HWND, cmd_id: usize) {
     match cmd_id {
         CMD_TOGGLE_SHELF => enqueue_command(ctx, DeferredCmd::ToggleVisibility),
+        CMD_PASTE_CLIPBOARD => enqueue_command(ctx, DeferredCmd::PasteFromClipboard),
         CMD_KEEP_OPEN => toggle_keep_open(ctx),
+        CMD_SHAKE_TOGGLE => toggle_shake_enabled(ctx),
         CMD_CLEAR_SHELF => enqueue_command(ctx, DeferredCmd::ClearAll),
+        CMD_CLEAR_TEMP_CACHE => enqueue_command(ctx, DeferredCmd::ClearTempCache),
         CMD_OPEN_SETTINGS => {
             if let Err(err) = SettingsV1::ensure_file_exists(&ctx.settings_path) {
                 log_warn(&format!("Failed creating default settings.json: {err}"));
@@ -894,28 +1243,43 @@ fn handle_menu_command(ctx: &Rc<AppContext>, hwnd: HWND, cmd_id: usize) {
 }
 
 fn handle_destroy(ctx: &Rc<AppContext>, hwnd: HWND) {
-    let (keep_open, last_position, mut worker, mut hotkey, mut tray) = {
+    let (
+        keep_open,
+        shake_enabled,
+        last_position,
+        mut mouse_hook,
+        mut temp_worker,
+        mut worker,
+        mut hotkey,
+        mut tray,
+    ) = {
         let mut st = ctx.state.borrow_mut();
         (
             st.settings.keep_open,
+            st.settings.shake_enabled,
             st.settings.last_position,
+            st.mouse_hook.take(),
+            st.temp_worker.take(),
             st.worker.take(),
             st.hotkey.take(),
             st.tray.take(),
         )
     };
-    persist_ui_state(&ctx.settings_path, keep_open, last_position);
+    persist_ui_and_shake_state(&ctx.settings_path, keep_open, shake_enabled, last_position);
 
     // SAFETY: Revokes OLE drop registration before window destruction completes.
     unsafe {
         let _ = KillTimer(hwnd, TIMER_HIGHLIGHT_EXPIRY);
         let _ = KillTimer(hwnd, TIMER_PRUNE_DELAY);
+        let _ = KillTimer(hwnd, TIMER_TEMP_SWEEP);
         let _ = RevokeDragDrop(hwnd);
     }
 
+    drop(mouse_hook.take());
+    drop(temp_worker.take());
     drop(worker.take());
     if let Some(ref mut hk) = hotkey {
-        hk.unregister();
+        hk.unregister_all();
     }
     if let Some(ref mut t) = tray {
         t.remove();
@@ -973,6 +1337,8 @@ fn execute_command(ctx: &Rc<AppContext>, cmd: DeferredCmd) {
             }
         }
         DeferredCmd::ReloadSettings => reload_settings_from_disk(ctx),
+        DeferredCmd::PasteFromClipboard => handle_paste_from_clipboard(ctx),
+        DeferredCmd::ClearTempCache => handle_clear_temp_cache(ctx),
         DeferredCmd::Exit => {
             // SAFETY: Triggers WM_DESTROY -> PostQuitMessage(0).
             unsafe {
@@ -1137,13 +1503,280 @@ fn repaint_if_visible(ctx: &Rc<AppContext>) {
     }
 }
 
+fn handle_paste_from_clipboard(ctx: &Rc<AppContext>) {
+    let clip_res = read_clipboard_payload(ctx.hwnd);
+    let payload = match clip_res {
+        Ok(Some((fmt_name, payload))) => {
+            log_info(&format!("Clipboard paste accepted format: {fmt_name}"));
+            payload
+        }
+        Ok(None) => {
+            log_info("Clipboard paste ignored: no supported format available");
+            return;
+        }
+        Err(err) => {
+            log_warn(&err);
+            TrayController::show_warning_balloon_on_hwnd(
+                ctx.hwnd,
+                "Floater Clipboard Warning",
+                &err,
+            );
+            return;
+        }
+    };
+
+    let active = handle_inbound_payload(ctx, payload);
+    let visible = ctx.state.borrow().guard.visible;
+    if active && !visible {
+        show_shelf(ctx, true);
+    }
+}
+
+fn handle_clear_temp_cache(ctx: &Rc<AppContext>) {
+    let (removed, visible) = {
+        let mut st = ctx.state.borrow_mut();
+        let removed = st.model.remove_temp_items();
+        st.guard.bump_clear_epoch();
+        if let Some(worker) = st.temp_worker.as_ref() {
+            worker.enqueue_clear_all_unlocked();
+        }
+        (removed, st.guard.visible)
+    };
+
+    if removed > 0 {
+        ctx.renderer.borrow_mut().mark_dirty();
+        if visible {
+            resize_and_paint_visible(ctx);
+        }
+    }
+}
+
+fn handle_temp_worker_outcomes(ctx: &Rc<AppContext>) {
+    let mut changed = false;
+    let mut error_msg: Option<String> = None;
+
+    let visible = {
+        let mut st = ctx.state.borrow_mut();
+        let outcomes = st
+            .temp_worker
+            .as_ref()
+            .map(TempDropWorker::drain_outcomes)
+            .unwrap_or_default();
+        let active_epoch = st.guard.clear_epoch;
+
+        for outcome in outcomes {
+            match outcome {
+                TempJobOutcome::Ready {
+                    job_id,
+                    clear_epoch,
+                    path,
+                    size_bytes,
+                    normalized_key,
+                } => {
+                    if clear_epoch == active_epoch
+                        && st
+                            .model
+                            .resolve_pending_image(job_id, path, size_bytes, normalized_key)
+                    {
+                        changed = true;
+                    }
+                }
+                TempJobOutcome::Failed {
+                    job_id,
+                    clear_epoch,
+                    error,
+                } => {
+                    if clear_epoch == active_epoch && st.model.fail_pending_image(job_id) {
+                        changed = true;
+                        error_msg = Some(error);
+                    }
+                }
+            }
+        }
+
+        st.guard.visible
+    };
+
+    if let Some(err) = error_msg {
+        TrayController::show_warning_balloon_on_hwnd(ctx.hwnd, "Floater Image Error", &err);
+    }
+
+    if changed {
+        ctx.renderer.borrow_mut().mark_dirty();
+        if visible {
+            resize_and_paint_visible(ctx);
+        }
+    }
+}
+
+fn handle_shake_trigger(ctx: &Rc<AppContext>) {
+    let (shake_enabled, busy_reason, excluded_apps) = {
+        let st = ctx.state.borrow();
+        let reason = if st.guard.visible {
+            Some("shelf already visible")
+        } else if st.guard.is_dragging_out {
+            Some("outgoing drag already active")
+        } else if st.header_dragging {
+            Some("header window move in progress")
+        } else {
+            None
+        };
+        (
+            st.settings.shake_enabled,
+            reason,
+            st.settings.excluded_apps.clone(),
+        )
+    };
+
+    if !shake_enabled {
+        return;
+    }
+    if let Some(reason) = busy_reason {
+        log_shake_suppressed(ctx, reason);
+        return;
+    }
+    if is_fullscreen_app_active() {
+        log_shake_suppressed(ctx, "fullscreen/presentation application active");
+        return;
+    }
+    if !excluded_apps.is_empty() {
+        if let Some(exe) = foreground_exe_lowercase() {
+            if excluded_apps.iter().any(|entry| entry == &exe) {
+                log_shake_suppressed(ctx, &format!("foreground app '{exe}' is excluded"));
+                return;
+            }
+        }
+    }
+
+    show_shelf(ctx, true);
+}
+
+fn log_shake_suppressed(ctx: &Rc<AppContext>, reason: &str) {
+    let now = Instant::now();
+    let mut st = ctx.state.borrow_mut();
+    let should_log = st
+        .last_shake_suppress_log
+        .map(|prev| now.duration_since(prev) >= SHAKE_SUPPRESS_LOG_THROTTLE)
+        .unwrap_or(true);
+    if should_log {
+        st.last_shake_suppress_log = Some(now);
+        log_info(&format!("Shake trigger suppressed: {reason}"));
+    }
+}
+
+fn collect_pinned_temp_paths(model: &ShelfModel, temp_dir: &Path) -> HashSet<PathBuf> {
+    let mut pinned: HashSet<PathBuf> = model.active_temp_paths().into_iter().collect();
+    for item in model.items() {
+        if matches!(
+            item.kind,
+            ShelfItemKind::VirtualText { .. } | ShelfItemKind::VirtualUrl { .. }
+        ) {
+            if !item.raw_path.as_os_str().is_empty() {
+                pinned.insert(item.raw_path.clone());
+            } else if let Some(name) = temp_filename_for_item(&item.kind) {
+                pinned.insert(temp_dir.join(name));
+            }
+        }
+    }
+    pinned
+}
+
+fn prepare_outbound_payload(
+    model: &mut ShelfModel,
+    temp_dir: &Path,
+) -> Result<OutboundDragPayload, String> {
+    if model.len() == 1 {
+        let item = &mut model.items_mut()[0];
+        match &item.kind {
+            ShelfItemKind::VirtualText {
+                text,
+                mode: TextDragMode::Text,
+            } => return Ok(OutboundDragPayload::SingleText(text.clone())),
+            ShelfItemKind::VirtualUrl {
+                url,
+                mode: TextDragMode::Text,
+            } => return Ok(OutboundDragPayload::SingleUrl(url.clone())),
+            ShelfItemKind::VirtualText {
+                text,
+                mode: TextDragMode::File,
+            } => {
+                let (path, _) = write_temp_text(temp_dir, text)?;
+                item.raw_path = path.clone();
+                return Ok(OutboundDragPayload::Files {
+                    paths: Arc::from(vec![path]),
+                    allow_move: false,
+                });
+            }
+            ShelfItemKind::VirtualUrl {
+                url,
+                mode: TextDragMode::File,
+            } => {
+                let (path, _) = write_temp_url(temp_dir, url)?;
+                item.raw_path = path.clone();
+                return Ok(OutboundDragPayload::Files {
+                    paths: Arc::from(vec![path]),
+                    allow_move: false,
+                });
+            }
+            ShelfItemKind::LocalPath => {
+                return Ok(OutboundDragPayload::Files {
+                    paths: Arc::from(vec![item.raw_path.clone()]),
+                    allow_move: true,
+                });
+            }
+            ShelfItemKind::TempFile | ShelfItemKind::PendingImage { .. } => {
+                return Ok(OutboundDragPayload::Files {
+                    paths: Arc::from(vec![item.raw_path.clone()]),
+                    allow_move: false,
+                });
+            }
+        }
+    }
+
+    let mut paths = Vec::with_capacity(model.len());
+    let mut allow_move = true;
+
+    for item in model.items_mut() {
+        match &item.kind {
+            ShelfItemKind::LocalPath => {
+                paths.push(item.raw_path.clone());
+            }
+            ShelfItemKind::TempFile => {
+                allow_move = false;
+                paths.push(item.raw_path.clone());
+            }
+            ShelfItemKind::VirtualText { text, .. } => {
+                allow_move = false;
+                let (path, _) = write_temp_text(temp_dir, text)?;
+                item.raw_path = path.clone();
+                paths.push(path);
+            }
+            ShelfItemKind::VirtualUrl { url, .. } => {
+                allow_move = false;
+                let (path, _) = write_temp_url(temp_dir, url)?;
+                item.raw_path = path.clone();
+                paths.push(path);
+            }
+            ShelfItemKind::PendingImage { .. } => {
+                return Err("Cannot drag while image is still preparing".to_string());
+            }
+        }
+    }
+
+    Ok(OutboundDragPayload::Files {
+        paths: paths.into(),
+        allow_move,
+    })
+}
+
 fn toggle_keep_open(ctx: &Rc<AppContext>) {
-    let (visible, keep_open, last_position) = {
+    let (visible, keep_open, shake_enabled, last_position) = {
         let mut st = ctx.state.borrow_mut();
         st.settings.keep_open = !st.settings.keep_open;
         (
             st.guard.visible,
             st.settings.keep_open,
+            st.settings.shake_enabled,
             st.settings.last_position,
         )
     };
@@ -1151,46 +1784,121 @@ fn toggle_keep_open(ctx: &Rc<AppContext>) {
     if visible {
         repaint_if_visible(ctx);
     }
-    persist_ui_state(&ctx.settings_path, keep_open, last_position);
+    persist_ui_and_shake_state(&ctx.settings_path, keep_open, shake_enabled, last_position);
+}
+
+fn toggle_shake_enabled(ctx: &Rc<AppContext>) {
+    let (target_enabled, existing_hook, keep_open, last_position) = {
+        let mut st = ctx.state.borrow_mut();
+        let next = !st.settings.shake_enabled;
+        st.settings.shake_enabled = next;
+        let hook = if next { None } else { st.mouse_hook.take() };
+        (next, hook, st.settings.keep_open, st.settings.last_position)
+    };
+
+    drop(existing_hook);
+
+    if target_enabled {
+        let spawn_res = MouseHookThread::spawn(ctx.hwnd, WM_APP_SHAKE_TRIGGER);
+        match spawn_res {
+            Ok(hook) => {
+                ctx.state.borrow_mut().mouse_hook = Some(hook);
+            }
+            Err(err) => {
+                log_warn(&err);
+                ctx.state.borrow_mut().settings.shake_enabled = false;
+                TrayController::show_warning_balloon_on_hwnd(
+                    ctx.hwnd,
+                    "Floater Shake Warning",
+                    &err,
+                );
+            }
+        }
+    }
+
+    let final_shake = ctx.state.borrow().settings.shake_enabled;
+    persist_ui_and_shake_state(&ctx.settings_path, keep_open, final_shake, last_position);
 }
 
 fn reload_settings_from_disk(ctx: &Rc<AppContext>) {
     let outcome = SettingsV1::load_or_default(&ctx.settings_path);
     if let Some(err) = outcome.warning {
-        let msg = format!("Settings reload failed (kept active hotkey): {err}");
+        let msg = format!("Settings reload failed (kept active hotkeys): {err}");
         log_warn(&msg);
         TrayController::show_warning_balloon_on_hwnd(ctx.hwnd, "Floater Settings Error", &msg);
         return;
     }
 
-    let mut hotkey = ctx.state.borrow_mut().hotkey.take();
-    let reload_res = hotkey
+    let (mut hotkey, existing_hook) = {
+        let mut st = ctx.state.borrow_mut();
+        let hk = st.hotkey.take();
+        let hook = if outcome.settings.shake_enabled {
+            None
+        } else {
+            st.mouse_hook.take()
+        };
+        (hk, hook)
+    };
+    drop(existing_hook);
+
+    let toggle_res = hotkey
         .as_mut()
-        .map(|hk| hk.reload(&outcome.settings.hotkey))
+        .map(|hk| hk.reload(HOTKEY_ID_TOGGLE, &outcome.settings.hotkey))
+        .unwrap_or(Ok(()));
+    let paste_res = hotkey
+        .as_mut()
+        .map(|hk| hk.reload(HOTKEY_ID_PASTE, &outcome.settings.paste_hotkey))
         .unwrap_or(Ok(()));
 
-    let visible = {
+    let needs_spawn_hook = {
         let mut st = ctx.state.borrow_mut();
         st.hotkey = hotkey;
-        if reload_res.is_ok() {
+        if toggle_res.is_ok() {
             st.settings.hotkey = outcome.settings.hotkey;
-            st.settings.keep_open = outcome.settings.keep_open;
         }
-        st.guard.visible
+        if paste_res.is_ok() {
+            st.settings.paste_hotkey = outcome.settings.paste_hotkey;
+        }
+        st.settings.keep_open = outcome.settings.keep_open;
+        st.settings.shake_enabled = outcome.settings.shake_enabled;
+        st.settings.excluded_apps = outcome.settings.excluded_apps;
+        st.settings.shake_enabled && st.mouse_hook.is_none()
     };
 
-    match reload_res {
-        Ok(()) => {
-            ctx.renderer.borrow_mut().mark_dirty();
-            if visible {
-                repaint_if_visible(ctx);
+    if needs_spawn_hook {
+        match MouseHookThread::spawn(ctx.hwnd, WM_APP_SHAKE_TRIGGER) {
+            Ok(hook) => {
+                ctx.state.borrow_mut().mouse_hook = Some(hook);
+            }
+            Err(err) => {
+                log_warn(&err);
+                TrayController::show_warning_balloon_on_hwnd(
+                    ctx.hwnd,
+                    "Floater Shake Warning",
+                    &err,
+                );
             }
         }
-        Err(err) => {
-            let msg = format!("Hotkey reload failed (kept previous hotkey): {err}");
-            log_warn(&msg);
-            TrayController::show_warning_balloon_on_hwnd(ctx.hwnd, "Floater Hotkey Conflict", &msg);
-        }
+    }
+
+    if let Err(err) = toggle_res {
+        let msg = format!("Hotkey reload failed (kept previous hotkey): {err}");
+        log_warn(&msg);
+        TrayController::show_warning_balloon_on_hwnd(ctx.hwnd, "Floater Hotkey Conflict", &msg);
+    }
+    if let Err(err) = paste_res {
+        let msg = format!("Paste hotkey reload failed (kept previous paste hotkey): {err}");
+        log_warn(&msg);
+        TrayController::show_warning_balloon_on_hwnd(
+            ctx.hwnd,
+            "Floater Paste Hotkey Conflict",
+            &msg,
+        );
+    }
+
+    ctx.renderer.borrow_mut().mark_dirty();
+    if ctx.state.borrow().guard.visible {
+        repaint_if_visible(ctx);
     }
 }
 
@@ -1220,8 +1928,14 @@ fn flush_local_prune_if_needed(ctx: &Rc<AppContext>) {
     }
 }
 
-fn persist_ui_state(path: &Path, keep_open: bool, last_position: Option<WindowPosition>) {
-    match SettingsV1::save_merged_ui_state(path, keep_open, last_position) {
+fn persist_ui_and_shake_state(
+    path: &Path,
+    keep_open: bool,
+    shake_enabled: bool,
+    last_position: Option<WindowPosition>,
+) {
+    match SettingsV1::save_merged_ui_and_shake_state(path, keep_open, shake_enabled, last_position)
+    {
         Ok(SaveOutcome::Saved) => {}
         Ok(SaveOutcome::AbortedInvalidDiskFile(err)) => {
             log_warn(&format!(

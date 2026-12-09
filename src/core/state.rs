@@ -6,7 +6,9 @@ use std::collections::VecDeque;
 pub enum DeferredCmd {
     ToggleVisibility,
     ShowAtCursor,
+    PasteFromClipboard,
     ClearAll,
+    ClearTempCache,
     ReloadSettings,
     Exit,
 }
