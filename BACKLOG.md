@@ -47,5 +47,4 @@ Multi-batch workspace expansion once single-shelf UX is battle-tested:
 ---
 
 ## Completed Milestones (Archive)
-- [x] **`v1.0.0` (2026-12-09):** Pure-Rust Windows 10/11 floating `CF_HDROP` shelf, `Win + \` summon, `WS_EX_NOACTIVATE`, copy-by-default `SHDoDragDrop`, `Keep-Open` + pruning, `PerMonitorV2` DPI scaling — see [CHANGELOG.md](CHANGELOG.md#100---2026-12-09).
-- [x] **`v1.1.0` (2026-12-10):** Non-file `TempDrop` (`24h` TTL / `500 MB` LRU), `Paste` & `Win + Shift + \`, `"Text"`/`"File"` format-isolated `IDataObject`, streaming PNG encoder, and `VK_LBUTTON`-gated `WH_MOUSE_LL` cursor shake — see [CHANGELOG.md](CHANGELOG.md#110---2026-12-10).
+- [x] **`v1.0.0` (2026-12-10):** Inaugural full public release — pure-Rust Windows 10/11 floating shelf (`WS_EX_NOACTIVATE`, `< 30 MB` RAM), Dropover `CompactSquare`/`ExpandedList` Dark Navy-Slate Glass UI refresh, `CF_HDROP` + `TempDrop` non-file staging (`24h` TTL / `500 MB` LRU), `Paste` / `Win + Shift + \`, `"Text"`/`"File"` format-isolated `IDataObject`, `VK_LBUTTON`-gated `WH_MOUSE_LL` cursor shake, `Start with Windows`, dynamic tray tooltip, and GitHub Actions CI/Release workflows — see [CHANGELOG.md](CHANGELOG.md#100---2026-12-10).
