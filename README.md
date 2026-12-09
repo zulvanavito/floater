@@ -35,25 +35,20 @@ Floater gives you an always-on-top shelf to gather local files, folders, browser
 - **`TempDrop` Janitor (`24h` TTL / `500 MB` LRU / Manual Clear):**
   - Sweeps expired (`> 24 hours`) and excess (`> 500 MB` oldest-first) files on startup and hourly while pinning active shelf items and skipping locked browser uploads.
   - **Clear Temp Cache** in the tray removes active temp/pending items (preserving `LocalPath` rows) and clears unlocked files on disk.
-- **Mixed-DPI & `Keep-Open` Mode:** `PerMonitorV2` scaling across monitors, virtualized scrolling above `6` rows (`MAX_STAGED_ITEMS = 5000`), and `TaskbarCreated` tray recovery.
+- **Mixed-DPI & `Keep-Open` Mode:** `PerMonitorV2` scaling across monitors, Dropover-style `220×220` Pure Square default with a toggleable `300×308` Expandable List (`5` visible rows with virtualized scrolling up to `MAX_STAGED_ITEMS = 5000`), and `TaskbarCreated` tray recovery.
 
 ## 3. User Guide
 
 ### Basic Workflow
-1. Launch `floater.exe` — Floater runs quietly in the Windows system tray.
+1. Launch `floater.exe` — Floater runs quietly in the Windows system tray (the tooltip dynamically reflects active hotkeys, hidden staged item counts, and `Shake: Off` state).
 2. **Summon While Dragging:** Drag files from Explorer or images/text/links from a browser and either **shake the cursor** (`VK_LBUTTON` held) or press **`Win + \`**.
-3. **Stage from Clipboard:** Click **`Paste`** in the shelf header, press **`Win + Shift + \`**, or choose **Add from Clipboard** in the tray menu. While bitmap PNG encoding runs in the background, the row shows `"Preparing..."` cleanly without freezing UI.
-4. **Adjust Single Text/URL Mode (Optional):** If the shelf holds 1 text snippet or URL, click the **`Text`** / **`File`** chip on that row before dragging to switch between inline paste and file drop.
-5. **Drag Out:** Click and drag inside the **list body** to deliver to Explorer, browsers, or chat apps (`Esc` or right-click cancels).
+3. **Stage from Clipboard:** Click the bottom **`Paste`** pill, press **`Win + Shift + \`**, or choose **Add from Clipboard** in the tray menu. If the clipboard is empty or unsupported, the square briefly shows `"Clipboard empty"`; while bitmap PNG encoding runs in the background, it shows `"Preparing..."` with an animated progress pill and a **`Cancel`** button.
+4. **Adjust Single Text/URL Mode (Optional):** If the shelf holds 1 text snippet or URL, click the **`Text`** / **`File`** pill before dragging to switch between inline paste and file drop.
+5. **Drag Out:** Click and drag inside the center **list/drop body** to deliver to Explorer, browsers, or chat apps (`Esc` or right-click cancels). Non-local or mixed batches display a subtle `Copy only` indicator.
 
-### Header & Card Controls
-- **Header Bar:** Drag to reposition the shelf (persisted on `WM_CAPTURECHANGED`).
-  - **`Pin` / `Pinned`:** Toggles `Keep-Open` mode (keeps items after dropping).
-  - **Badge:** Shows `"1 item"` / `"N items"`.
-  - **`Paste`:** Stages supported clipboard content onto the shelf.
-  - **`Clear`:** Clears all staged items from the shelf.
-  - **`×` (Header):** Hides the shelf and releases rendering buffers.
-- **List Body:** Starts `SHDoDragDrop` across staged items (`×` removes an individual row; mouse wheel scrolls when `> 6` rows).
+### Shelf Views & Card Controls
+- **Pure Square Mode (`220×220`, default):** Frameless Dark Navy-Slate Glass card (`r = 24 px`) with top-left `×` (Hide), top-right `Pin` (`Keep-Open`), conditional `≡` (Expand to list when `>= 1` item is staged), divider-free top drag region, center drop/stacked-icon drag-out zone, and contextual bottom pill buttons (`Paste`, `Cancel`, `Text`/`File` + `Clear`, or `Paste` + `Clear`).
+- **Expanded List Mode (`300×308`, `r = 22 px`):** Shows up to `5` scrollable rows with per-item `×` remove buttons, collapse-to-square toggle, `Paste`/`Cancel`, and `Clear` (auto-collapsing back to Pure Square when empty).
 
 ### System Tray Menu (Right-Click)
 | Menu Item | Action |
@@ -62,10 +57,13 @@ Floater gives you an always-on-top shelf to gather local files, folders, browser
 | **Add from Clipboard** | Extracts clipboard payload onto the shelf (revealing it if hidden). |
 | **Keep-Open** | Checks/unchecks `Keep-Open` mode and saves to `settings.json`. |
 | **Shake to Show** | Dynamically enables/disables the `WH_MOUSE_LL` cursor shake hook and saves to `settings.json`. |
+| **Start with Windows** | Registers/unregisters `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Floater` for automatic login launch. |
 | **Clear Shelf** | Shown when items are staged; clears all entries from the shelf. |
 | **Clear Temp Cache** | Removes active `TempDrop` / pending rows (preserving local files) and deletes unlocked cached files. |
+| **Reset Shelf Position** | Clears saved coordinates and centers the shelf inside the active monitor's work area (`rcWork`). |
 | **Open Settings** | Creates `%LOCALAPPDATA%\Floater\settings.json` if missing and opens it. |
-| **Reload Settings** | Reloads hotkeys, `keep_open`, `shake_enabled`, and `excluded_apps` live without losing existing valid bindings on conflict. |
+| **Reload Settings** | Reloads hotkeys, `keep_open`, `shake_enabled`, `excluded_apps`, and updates the tray shortcut tooltip live. |
+| **Open TempDrop Folder** | Opens `%LOCALAPPDATA%\Floater\TempDrop\` in File Explorer. |
 | **Open Log Folder** | Opens `%LOCALAPPDATA%\Floater\logs\` in File Explorer. |
 | **Exit** | Saves preferences safely, stops background threads, revokes OLE drag-drop, and exits. |
 
@@ -116,13 +114,13 @@ cargo build --release
 ```
 Output executable: `target\release\floater.exe` (`lto = true`, `codegen-units = 1`, `opt-level = "s"`, `strip = true`).
 
-To run automatically on startup, copy `floater.exe` to a permanent folder, open `shell:startup` (`Win + R`), and create a shortcut pointing to `floater.exe`.
+To run automatically on startup, right-click Floater's tray icon and toggle **Start with Windows** (or copy `floater.exe` to a permanent folder first so the registered path stays fixed). Automated CI and tagged Windows x64 GitHub Releases (`SHA256SUMS.txt` + `.zip` / `.exe`) run via `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
 
 ## 6. Code Architecture
 
-- **`src/core/` (Pure Rust, zero Win32 imports):** `model.rs` (`ShelfItemKind`, `TextDragMode`, FNV-1a keys), `layout.rs` (`PasteBtn`, `RowModeToggle`, DPI geometry), `settings.rs` (`SettingsV1` + `shake_enabled`/`excluded_apps`/`paste_hotkey`), and `state.rs` (`OutgoingDragGuard`, `DeferredCmd`).
-- **`src/render/` (Pure-CPU Rendering):** `mod.rs` (card, `Paste`, `"Text"`/`"File"` chip, `"Preparing..."`, `SHDRAGIMAGE`), `icons.rs` (`48×48` Shell icon LRU + synthetic vector badges for virtual/pending items), `text.rs` (`fontdue` `segoeui.ttf`), `surface.rs` (`CreateDIBSection` + `UpdateLayeredWindow`).
-- **`src/platform/` (Win32 / COM / OLE):** `mouse_hook.rs` (`WH_MOUSE_LL` thread + fullscreen/exclusion guards), `temp_drop.rs` (streaming `png` encoder + `24h` TTL / `500 MB` LRU janitor), `hotkey.rs`, `tray.rs`, `ole_drop.rs` (drop & clipboard extraction), `ole_drag.rs` (split `IDataObject`), `metadata.rs`, `lifecycle.rs`, and `window.rs`.
+- **`src/core/` (Pure Rust, zero Win32 imports):** `model.rs` (`ShelfItemKind`, `TextDragMode`, `format_batch_summary`, FNV-1a keys), `layout.rs` (`ShelfViewMode` `CompactSquare`/`ExpandedList`, `LayoutQuery`, `HitTarget`, DPI geometry), `settings.rs` (`SettingsV1`, `HotkeyConfig::display_label`, `shake_enabled`/`excluded_apps`/`paste_hotkey`), and `state.rs` (`OutgoingDragGuard`, `DeferredCmd`, `PulseKind`, `format_tray_tooltip`).
+- **`src/render/` (Pure-CPU Rendering):** `mod.rs` (Dark Navy-Slate Glass + Cyan–Royal Blue card, cloud silhouette, stacked icons, `"Preparing..."` progress pill, `"Text"`/`"File"` chip, `SHDRAGIMAGE`), `icons.rs` (`48×48` Shell icon LRU, rotated stacked draw, synthetic vector badges), `text.rs` (`fontdue` `segoeui.ttf`), `surface.rs` (`CreateDIBSection` + `UpdateLayeredWindow`).
+- **`src/platform/` (Win32 / COM / OLE):** `autostart.rs` (`HKCU\...\Run` startup registration), `mouse_hook.rs` (`WH_MOUSE_LL` thread + fullscreen/exclusion guards), `temp_drop.rs` (streaming `png` encoder + `24h` TTL / `500 MB` LRU janitor), `hotkey.rs`, `tray.rs`, `ole_drop.rs` (drop & clipboard extraction), `ole_drag.rs` (split `IDataObject`), `metadata.rs`, `lifecycle.rs`, and `window.rs`.
 
 Detailed specifications live in [docs/designs/floater-v1.md](docs/designs/floater-v1.md) and [docs/designs/floater-v1.1.md](docs/designs/floater-v1.1.md).
 

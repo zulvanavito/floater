@@ -1,0 +1,51 @@
+# Floater Backlog
+
+Planned work and roadmap tracks for **Floater**.
+
+**Status Legend:** `[ ]` Todo · `[-]` In Progress · `[x]` Done
+
+---
+
+## Track 1 — `v1.1.x` Operational Polish & Release Engineering
+Low-risk daily usability and distribution improvements on top of `v1.1.0`:
+
+- [x] **Tray Toggle "Start with Windows":** Add tray menu entry to register/unregister the active executable path in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`src/platform/autostart.rs`) without requiring manual `shell:startup` shortcut setup.
+- [x] **GitHub Actions CI & Automated Release Workflow:** Configure `.github/workflows/ci.yml` and `.github/workflows/release.yml` to run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, and publish `floater-<tag>-windows-x64.{exe,zip}` + `SHA256SUMS.txt` on `v*` tags.
+- [x] **Minor UX & Diagnostic Polish:** Reflect active summon/paste hotkeys dynamically in the tray tooltip and add an **Open TempDrop Folder** menu shortcut.
+
+## UI/UX Refresh — Dropover Pure Square & Icon-Aligned Polish (Option A)
+Squircle-inspired visual overhaul matching [assets/floater.png](assets/floater.png) and the rounded-square Dropover layout (pure-CPU `tiny-skia`, dark-only palette, `< 30 MB` Working Set, `WS_EX_NOACTIVATE`):
+
+- [x] **`CompactSquare` Geometry (`220×220`, `r = 24 px`) & Frameless Chrome:** Replace rectangular `320 px` bar header/divider with rounded square chrome featuring top-left circular `×` (`HideBtn`), top-right circular `Pin` (`KeepOpenBtn`), conditional circular `≡` (`ToggleExpandBtn` when `items >= 1`), and divider-free top `HeaderMove` drag region.
+- [x] **Square Content States (`Empty`, `Stacked`, `Preparing`):**
+  - Empty state: subtle `tiny-skia` Floater cloud vector silhouette + `"Drop or Paste"` + bottom pill `Paste` button (Cyan glow on `drop_hover`).
+  - Stacked items state: centered `56×56` icon (1 item) or angled stacked icons (multi-item) + compact summary (`filename` or `"N items · total size"`), wide center `ListBody` drag-out zone, and bottom pill controls (`Text`/`File` chip for single text/URL + `Clear` / `Paste`).
+  - Preparing state (`PendingImage`): `"Preparing..."` label + indeterminate Cyan–Royal Blue pill progress bar + bottom pill `Cancel` button.
+- [x] **`ExpandedList` Detail Toggle (`300×308`, `r = 22 px`):** Toggleable scrollable detail view showing per-row `×` remove buttons and a collapse-to-square button (automatically collapsing back to `CompactSquare` when empty).
+- [x] **Dark Navy-Slate Glass + Cyan–Royal Blue Theme (Dark-Only):** Diagonal translucent Navy-Slate fill (`#111827` -> `#1A2234`, `alpha ~228–236`), 2-layer glass rim (`1 px` dark outer + `1 px` inner ice-blue highlight), Cyan (`#38BDF8`) -> Royal Blue (`#2563EB`) active accents, translucent circular/pill buttons, and `400–500 ms` rounded border pulse (`cyan` add / `amber` duplicate).
+- [x] **UX Micro-Interactions & Tray Status Polish:**
+  - Lightweight hover state (`hovered_target: HitTarget` via `WM_MOUSEMOVE` + `TrackMouseEvent(TME_LEAVE)`, repaint only on target change).
+  - Inline `"Clipboard empty"` transient status (`~1.2s`) when clicking `Paste` on an empty clipboard.
+  - Subtle `Copy only` visual cue when `TempDrop` or mixed items lock `SHDoDragDrop` to `DROPEFFECT_COPY`.
+  - Dynamic tray tooltip status (include staged item count while hidden / `Shake` off indicator) and **Reset Shelf Position** tray menu action.
+
+## Track 2 — `v1.2` Single-Shelf Daily Productivity
+High-value single-shelf workflow enhancements preserving `< 30 MB` Total Working Set and `WS_EX_NOACTIVATE`:
+
+- [ ] **Partial Multi-Select Drag-Out:** Support `Ctrl` / `Shift` + click item selection in the list body so drag-out can deliver only selected items instead of always sending the entire shelf.
+- [ ] **Edge Docking:** Allow collapsing the shelf into a thin screen-edge tab and expanding on hover/click without hiding staged contents or stealing focus.
+- [ ] **NTFS File-ID Path Healing (`Keep-Open`):** Track 128-bit `FileIdInfo` / `OpenFileById` so local files `Shift`-moved on the same NTFS volume update their staged path instead of being pruned.
+- [ ] **Lightweight Image Thumbnails:** Optional cached thumbnail previews for local and `TempDrop` image rows within strict `< 30 MB` RAM limits.
+- [ ] **CPU DirectWrite Text Fallback:** Optional `IDWriteBitmapRenderTarget` fallback (zero `D3D11`/`D2D1` GPU context) for full Unicode/CJK/Emoji filenames missing from `segoeui.ttf`.
+
+## Track 3 — `v2.0` Multi-Shelf Architecture
+Multi-batch workspace expansion once single-shelf UX is battle-tested:
+
+- [ ] **Multi-Shelf Window Manager (`max_shelves = 2–3`):** Refactor single-window ownership (`AppContext`, `SingleInstanceMutex` wake handling, worker routing) to share one `FontRenderer` and `IconCache` across concurrent shelves while allocating `CpuSurface` DIB buffers only when visible to stay `< 30 MB` RAM.
+- [ ] **Multi-Shelf Summon & Position Persistence:** Define predictable `Win + \` / shake spawn semantics across multiple shelves and multi-shelf position saving while maintaining config compatibility.
+
+---
+
+## Completed Milestones (Archive)
+- [x] **`v1.0.0` (2026-12-09):** Pure-Rust Windows 10/11 floating `CF_HDROP` shelf, `Win + \` summon, `WS_EX_NOACTIVATE`, copy-by-default `SHDoDragDrop`, `Keep-Open` + pruning, `PerMonitorV2` DPI scaling — see [CHANGELOG.md](CHANGELOG.md#100---2026-12-09).
+- [x] **`v1.1.0` (2026-12-10):** Non-file `TempDrop` (`24h` TTL / `500 MB` LRU), `Paste` & `Win + Shift + \`, `"Text"`/`"File"` format-isolated `IDataObject`, streaming PNG encoder, and `VK_LBUTTON`-gated `WH_MOUSE_LL` cursor shake — see [CHANGELOG.md](CHANGELOG.md#110---2026-12-10).

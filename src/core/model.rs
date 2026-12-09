@@ -146,6 +146,26 @@ impl ShelfModel {
             .any(|item| matches!(item.kind, ShelfItemKind::PendingImage { .. }))
     }
 
+    /// Removes all `PendingImage` items (e.g. when cancelled) and returns the count removed.
+    pub fn remove_pending_images(&mut self) -> usize {
+        let before = self.items.len();
+        self.items
+            .retain(|item| !matches!(item.kind, ShelfItemKind::PendingImage { .. }));
+        self.clamp_scroll();
+        before - self.items.len()
+    }
+
+    /// Returns true when outbound drag-out will lock `SHDoDragDrop` to `DROPEFFECT_COPY`.
+    pub fn is_copy_only_batch(&self) -> bool {
+        !self.items.is_empty()
+            && self.items.iter().any(|item| {
+                !matches!(
+                    item.kind,
+                    ShelfItemKind::LocalPath | ShelfItemKind::PendingImage { .. }
+                )
+            })
+    }
+
     /// Returns true when the shelf contains exactly one toggleable text or URL item.
     pub fn is_single_toggleable(&self) -> bool {
         self.items.len() == 1
@@ -391,5 +411,36 @@ pub fn format_size_bytes(is_dir: bool, size_bytes: Option<u64>) -> String {
         format!("{:.1} MB", bytes as f64 / MB)
     } else {
         format!("{:.1} GB", bytes as f64 / GB)
+    }
+}
+
+/// Formats a compact single-line summary for `CompactSquare` stacked items.
+pub fn format_batch_summary(items: &[ShelfItem]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    if items.len() == 1 {
+        return items[0].display_name.clone();
+    }
+
+    let mut total_bytes = 0u64;
+    let mut has_file_size = false;
+    for item in items {
+        if !item.is_dir {
+            if let Some(bytes) = item.size_bytes {
+                total_bytes = total_bytes.saturating_add(bytes);
+                has_file_size = true;
+            }
+        }
+    }
+
+    if has_file_size {
+        format!(
+            "{} items · {}",
+            items.len(),
+            format_size_bytes(false, Some(total_bytes))
+        )
+    } else {
+        format!("{} items", items.len())
     }
 }

@@ -1,4 +1,34 @@
 use std::collections::VecDeque;
+use std::time::Duration;
+
+/// Duration of the rounded border pulse on item drop or duplicate detection.
+pub const BORDER_PULSE_DURATION: Duration = Duration::from_millis(450);
+
+/// Display mode of the floating shelf window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShelfViewMode {
+    #[default]
+    CompactSquare,
+    ExpandedList,
+}
+
+impl ShelfViewMode {
+    /// Auto-collapses to `CompactSquare` whenever the shelf has no staged items.
+    pub fn normalize(self, item_count: usize) -> Self {
+        if item_count == 0 {
+            Self::CompactSquare
+        } else {
+            self
+        }
+    }
+}
+
+/// Visual pulse tone triggered on the shelf outer border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PulseKind {
+    Added,
+    Duplicate,
+}
 
 /// Commands that mutate shelf visibility, contents, or lifecycle and must be deferred
 /// while a nested `SHDoDragDrop` modal loop is on the STA call stack.
@@ -9,6 +39,7 @@ pub enum DeferredCmd {
     PasteFromClipboard,
     ClearAll,
     ClearTempCache,
+    ResetPosition,
     ReloadSettings,
     Exit,
 }
@@ -58,5 +89,35 @@ impl OutgoingDragGuard {
 
     pub fn pending_deferred_len(&self) -> usize {
         self.deferred.len()
+    }
+}
+
+/// Formats the dynamic system-tray tooltip including staged count (when hidden) and shake status.
+pub fn format_tray_tooltip(
+    summon_label: &str,
+    paste_label: &str,
+    staged_count: usize,
+    visible: bool,
+    shake_enabled: bool,
+) -> String {
+    let mut chips: Vec<String> = Vec::new();
+    if !visible && staged_count > 0 {
+        if staged_count == 1 {
+            chips.push("1 item staged".to_string());
+        } else {
+            chips.push(format!("{staged_count} items staged"));
+        }
+    }
+    if !shake_enabled {
+        chips.push("Shake: Off".to_string());
+    }
+
+    if chips.is_empty() {
+        format!("Floater — {summon_label} (Paste: {paste_label})")
+    } else {
+        format!(
+            "Floater — {} · {summon_label} (Paste: {paste_label})",
+            chips.join(" · ")
+        )
     }
 }

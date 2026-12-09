@@ -1,14 +1,22 @@
 use std::ops::Range;
 
+use crate::core::state::ShelfViewMode;
+
 /// Standard Windows baseline DPI used for logical pixel constants.
 pub const BASELINE_DPI: f32 = 96.0;
-pub const CARD_WIDTH: f32 = 320.0;
-pub const CORNER_RADIUS: f32 = 8.0;
-pub const OUTER_PADDING: f32 = 4.0;
-pub const HEADER_HEIGHT: f32 = 36.0;
-pub const EMPTY_BODY_HEIGHT: f32 = 56.0;
+pub const COMPACT_SIZE: f32 = 220.0;
+pub const COMPACT_CORNER_RADIUS: f32 = 24.0;
+pub const COMPACT_HEADER_HEIGHT: f32 = 44.0;
+pub const COMPACT_FOOTER_HEIGHT: f32 = 46.0;
+pub const CHROME_BTN_SIZE: f32 = 24.0;
+
+pub const EXPANDED_WIDTH: f32 = 300.0;
+pub const EXPANDED_HEIGHT: f32 = 308.0;
+pub const EXPANDED_CORNER_RADIUS: f32 = 22.0;
+pub const EXPANDED_HEADER_HEIGHT: f32 = 44.0;
+pub const EXPANDED_FOOTER_HEIGHT: f32 = 44.0;
 pub const ROW_HEIGHT: f32 = 44.0;
-pub const MAX_VISIBLE_ROWS: usize = 6;
+pub const MAX_VISIBLE_ROWS: usize = 5;
 pub const SCROLL_THUMB_WIDTH: f32 = 4.0;
 pub const MIN_SCROLL_THUMB_HEIGHT: f32 = 20.0;
 pub const SPAWN_OFFSET_LOGICAL: f32 = 16.0;
@@ -66,17 +74,34 @@ pub struct WorkArea {
 }
 
 /// Logical interactive target inside the shelf card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HitTarget {
     HeaderMove,
     KeepOpenBtn,
+    ToggleExpandBtn,
     PasteBtn,
+    CancelPendingBtn,
     ClearAllBtn,
     HideBtn,
     RowRemove(usize),
     RowModeToggle(usize),
     ListBody,
+    #[default]
     None,
+}
+
+/// Button target paired with its scaled rectangle.
+pub type FooterButton = (HitTarget, RectF);
+
+/// Parameters required to evaluate layout hit-testing and footer pill placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutQuery {
+    pub mode: ShelfViewMode,
+    pub scroll_offset: usize,
+    pub item_count: usize,
+    pub single_toggleable: bool,
+    pub has_pending: bool,
+    pub dpi: u32,
 }
 
 /// Pure-Rust DPI-scaled geometry, hit-testing, and monitor clamping calculator.
@@ -92,102 +117,169 @@ impl LayoutEngine {
         }
     }
 
-    pub fn card_size(item_count: usize, dpi: u32) -> SizeI {
+    pub fn card_size(mode: ShelfViewMode, dpi: u32) -> SizeI {
         let scale = Self::dpi_scale(dpi);
-        let logical_height = if item_count == 0 {
-            HEADER_HEIGHT + EMPTY_BODY_HEIGHT + 2.0 * OUTER_PADDING
-        } else {
-            let visible_rows = item_count.min(MAX_VISIBLE_ROWS) as f32;
-            HEADER_HEIGHT + visible_rows * ROW_HEIGHT + 2.0 * OUTER_PADDING
+        let (w, h) = match mode {
+            ShelfViewMode::CompactSquare => (COMPACT_SIZE, COMPACT_SIZE),
+            ShelfViewMode::ExpandedList => (EXPANDED_WIDTH, EXPANDED_HEIGHT),
         };
-
         SizeI {
-            width: (CARD_WIDTH * scale).round() as i32,
-            height: (logical_height * scale).round() as i32,
+            width: (w * scale).round() as i32,
+            height: (h * scale).round() as i32,
         }
     }
 
-    pub fn header_rect(dpi: u32) -> RectF {
-        RectF::new(
-            OUTER_PADDING,
-            OUTER_PADDING,
-            CARD_WIDTH - 2.0 * OUTER_PADDING,
-            HEADER_HEIGHT,
-        )
-        .scale(Self::dpi_scale(dpi))
+    pub fn corner_radius(mode: ShelfViewMode, dpi: u32) -> f32 {
+        let scale = Self::dpi_scale(dpi);
+        match mode {
+            ShelfViewMode::CompactSquare => COMPACT_CORNER_RADIUS * scale,
+            ShelfViewMode::ExpandedList => EXPANDED_CORNER_RADIUS * scale,
+        }
     }
 
-    pub fn keep_open_btn_rect(dpi: u32) -> RectF {
-        RectF::new(8.0, 10.0, 58.0, 24.0).scale(Self::dpi_scale(dpi))
-    }
-
-    pub fn item_count_badge_rect(dpi: u32) -> RectF {
-        RectF::new(70.0, 10.0, 56.0, 24.0).scale(Self::dpi_scale(dpi))
-    }
-
-    pub fn paste_btn_rect(dpi: u32) -> RectF {
-        RectF::new(162.0, 10.0, 54.0, 24.0).scale(Self::dpi_scale(dpi))
-    }
-
-    pub fn clear_all_btn_rect(dpi: u32) -> RectF {
-        RectF::new(222.0, 10.0, 52.0, 24.0).scale(Self::dpi_scale(dpi))
-    }
-
-    pub fn hide_btn_rect(dpi: u32) -> RectF {
-        RectF::new(280.0, 10.0, 30.0, 24.0).scale(Self::dpi_scale(dpi))
-    }
-
-    pub fn list_body_rect(item_count: usize, dpi: u32) -> RectF {
-        let body_h = if item_count == 0 {
-            EMPTY_BODY_HEIGHT
-        } else {
-            item_count.min(MAX_VISIBLE_ROWS) as f32 * ROW_HEIGHT
+    pub fn header_rect(mode: ShelfViewMode, dpi: u32) -> RectF {
+        let (w, h) = match mode {
+            ShelfViewMode::CompactSquare => (COMPACT_SIZE, COMPACT_HEADER_HEIGHT),
+            ShelfViewMode::ExpandedList => (EXPANDED_WIDTH, EXPANDED_HEADER_HEIGHT),
         };
+        RectF::new(0.0, 0.0, w, h).scale(Self::dpi_scale(dpi))
+    }
 
-        RectF::new(
-            OUTER_PADDING,
-            OUTER_PADDING + HEADER_HEIGHT,
-            CARD_WIDTH - 2.0 * OUTER_PADDING,
-            body_h,
-        )
-        .scale(Self::dpi_scale(dpi))
+    pub fn hide_btn_rect(mode: ShelfViewMode, dpi: u32) -> RectF {
+        let y = match mode {
+            ShelfViewMode::CompactSquare => 12.0,
+            ShelfViewMode::ExpandedList => 10.0,
+        };
+        RectF::new(12.0, y, CHROME_BTN_SIZE, CHROME_BTN_SIZE).scale(Self::dpi_scale(dpi))
+    }
+
+    pub fn keep_open_btn_rect(mode: ShelfViewMode, dpi: u32) -> RectF {
+        let (x, y) = match mode {
+            ShelfViewMode::CompactSquare => (184.0, 12.0),
+            ShelfViewMode::ExpandedList => (264.0, 10.0),
+        };
+        RectF::new(x, y, CHROME_BTN_SIZE, CHROME_BTN_SIZE).scale(Self::dpi_scale(dpi))
+    }
+
+    pub fn toggle_expand_btn_rect(
+        mode: ShelfViewMode,
+        item_count: usize,
+        dpi: u32,
+    ) -> Option<RectF> {
+        let scale = Self::dpi_scale(dpi);
+        match mode {
+            ShelfViewMode::CompactSquare if item_count >= 1 => {
+                Some(RectF::new(152.0, 12.0, CHROME_BTN_SIZE, CHROME_BTN_SIZE).scale(scale))
+            }
+            ShelfViewMode::CompactSquare => None,
+            ShelfViewMode::ExpandedList => {
+                Some(RectF::new(232.0, 10.0, CHROME_BTN_SIZE, CHROME_BTN_SIZE).scale(scale))
+            }
+        }
+    }
+
+    pub fn list_body_rect(mode: ShelfViewMode, dpi: u32) -> RectF {
+        let rect = match mode {
+            ShelfViewMode::CompactSquare => RectF::new(
+                0.0,
+                COMPACT_HEADER_HEIGHT,
+                COMPACT_SIZE,
+                COMPACT_SIZE - COMPACT_HEADER_HEIGHT - COMPACT_FOOTER_HEIGHT,
+            ),
+            ShelfViewMode::ExpandedList => RectF::new(
+                0.0,
+                EXPANDED_HEADER_HEIGHT,
+                EXPANDED_WIDTH,
+                MAX_VISIBLE_ROWS as f32 * ROW_HEIGHT,
+            ),
+        };
+        rect.scale(Self::dpi_scale(dpi))
+    }
+
+    /// Returns the active bottom pill controls for the current view mode and shelf contents.
+    pub fn footer_buttons(query: LayoutQuery) -> (Option<FooterButton>, Option<FooterButton>) {
+        let scale = Self::dpi_scale(query.dpi);
+        match query.mode {
+            ShelfViewMode::CompactSquare => {
+                if query.has_pending {
+                    (
+                        Some((
+                            HitTarget::CancelPendingBtn,
+                            RectF::new(58.0, 180.0, 104.0, 28.0).scale(scale),
+                        )),
+                        None,
+                    )
+                } else if query.item_count == 0 {
+                    (
+                        Some((
+                            HitTarget::PasteBtn,
+                            RectF::new(58.0, 180.0, 104.0, 28.0).scale(scale),
+                        )),
+                        None,
+                    )
+                } else {
+                    let left_target = if query.item_count == 1 && query.single_toggleable {
+                        HitTarget::RowModeToggle(0)
+                    } else {
+                        HitTarget::PasteBtn
+                    };
+                    (
+                        Some((
+                            left_target,
+                            RectF::new(16.0, 180.0, 90.0, 28.0).scale(scale),
+                        )),
+                        Some((
+                            HitTarget::ClearAllBtn,
+                            RectF::new(114.0, 180.0, 90.0, 28.0).scale(scale),
+                        )),
+                    )
+                }
+            }
+            ShelfViewMode::ExpandedList => {
+                let left_rect = RectF::new(14.0, 272.0, 132.0, 26.0).scale(scale);
+                let right_rect = RectF::new(154.0, 272.0, 132.0, 26.0).scale(scale);
+                let left_target = if query.has_pending {
+                    HitTarget::CancelPendingBtn
+                } else {
+                    HitTarget::PasteBtn
+                };
+                (
+                    Some((left_target, left_rect)),
+                    Some((HitTarget::ClearAllBtn, right_rect)),
+                )
+            }
+        }
     }
 
     fn row_y_logical(vis_idx: usize) -> f32 {
-        OUTER_PADDING + HEADER_HEIGHT + vis_idx as f32 * ROW_HEIGHT
+        EXPANDED_HEADER_HEIGHT + vis_idx as f32 * ROW_HEIGHT
     }
 
     pub fn row_rect(vis_idx: usize, dpi: u32) -> RectF {
-        RectF::new(
-            OUTER_PADDING,
-            Self::row_y_logical(vis_idx),
-            CARD_WIDTH - 2.0 * OUTER_PADDING,
-            ROW_HEIGHT,
-        )
-        .scale(Self::dpi_scale(dpi))
+        RectF::new(8.0, Self::row_y_logical(vis_idx) + 2.0, 284.0, 40.0).scale(Self::dpi_scale(dpi))
     }
 
     pub fn row_icon_rect(vis_idx: usize, dpi: u32) -> RectF {
-        RectF::new(12.0, Self::row_y_logical(vis_idx) + 10.0, 24.0, 24.0)
+        RectF::new(16.0, Self::row_y_logical(vis_idx) + 10.0, 24.0, 24.0)
             .scale(Self::dpi_scale(dpi))
     }
 
     pub fn row_mode_toggle_rect(vis_idx: usize, dpi: u32) -> RectF {
-        RectF::new(194.0, Self::row_y_logical(vis_idx) + 10.0, 42.0, 24.0)
+        RectF::new(166.0, Self::row_y_logical(vis_idx) + 10.0, 44.0, 24.0)
             .scale(Self::dpi_scale(dpi))
     }
 
     pub fn row_text_rect_for_row(vis_idx: usize, single_toggleable: bool, dpi: u32) -> RectF {
-        let width = if single_toggleable { 146.0 } else { 176.0 };
-        RectF::new(44.0, Self::row_y_logical(vis_idx), width, ROW_HEIGHT)
+        let width = if single_toggleable { 114.0 } else { 158.0 };
+        RectF::new(48.0, Self::row_y_logical(vis_idx), width, ROW_HEIGHT)
             .scale(Self::dpi_scale(dpi))
     }
 
     pub fn row_size_rect_for_row(vis_idx: usize, single_toggleable: bool, dpi: u32) -> RectF {
         let (x, width) = if single_toggleable {
-            (240.0, 38.0)
+            (214.0, 44.0)
         } else {
-            (224.0, 54.0)
+            (210.0, 48.0)
         };
         RectF::new(x, Self::row_y_logical(vis_idx), width, ROW_HEIGHT).scale(Self::dpi_scale(dpi))
     }
@@ -201,7 +293,7 @@ impl LayoutEngine {
     }
 
     pub fn row_remove_btn_rect(vis_idx: usize, dpi: u32) -> RectF {
-        RectF::new(282.0, Self::row_y_logical(vis_idx) + 10.0, 24.0, 24.0)
+        RectF::new(264.0, Self::row_y_logical(vis_idx) + 11.0, 22.0, 22.0)
             .scale(Self::dpi_scale(dpi))
     }
 
@@ -217,8 +309,8 @@ impl LayoutEngine {
         }
 
         let scale = Self::dpi_scale(dpi);
-        let body_y = OUTER_PADDING + HEADER_HEIGHT;
-        let body_h = MAX_VISIBLE_ROWS as f32 * ROW_HEIGHT;
+        let body_y = EXPANDED_HEADER_HEIGHT + 4.0;
+        let body_h = (MAX_VISIBLE_ROWS as f32 * ROW_HEIGHT) - 8.0;
         let max_scroll = (item_count - MAX_VISIBLE_ROWS) as f32;
         let clamped_offset = (scroll_offset as f32).min(max_scroll);
 
@@ -226,47 +318,61 @@ impl LayoutEngine {
         let thumb_h = raw_thumb_h.clamp(MIN_SCROLL_THUMB_HEIGHT, body_h);
         let travel = (body_h - thumb_h).max(0.0);
         let thumb_y = body_y + travel * (clamped_offset / max_scroll);
-        let thumb_x = CARD_WIDTH - OUTER_PADDING - SCROLL_THUMB_WIDTH;
+        let thumb_x = EXPANDED_WIDTH - 7.0;
 
         Some(RectF::new(thumb_x, thumb_y, SCROLL_THUMB_WIDTH, thumb_h).scale(scale))
     }
 
-    pub fn hit_test(
-        x: f32,
-        y: f32,
-        scroll_offset: usize,
-        item_count: usize,
-        single_toggleable: bool,
-        dpi: u32,
-    ) -> HitTarget {
-        if Self::keep_open_btn_rect(dpi).contains(x, y) {
-            return HitTarget::KeepOpenBtn;
+    pub fn hit_test(x: f32, y: f32, query: LayoutQuery) -> HitTarget {
+        let card = Self::card_size(query.mode, query.dpi);
+        if x < 0.0 || y < 0.0 || x >= card.width as f32 || y >= card.height as f32 {
+            return HitTarget::None;
         }
-        if Self::paste_btn_rect(dpi).contains(x, y) {
-            return HitTarget::PasteBtn;
-        }
-        if Self::clear_all_btn_rect(dpi).contains(x, y) {
-            return HitTarget::ClearAllBtn;
-        }
-        if Self::hide_btn_rect(dpi).contains(x, y) {
+
+        if Self::hide_btn_rect(query.mode, query.dpi).contains(x, y) {
             return HitTarget::HideBtn;
         }
-        if Self::header_rect(dpi).contains(x, y) {
+        if Self::keep_open_btn_rect(query.mode, query.dpi).contains(x, y) {
+            return HitTarget::KeepOpenBtn;
+        }
+        if let Some(toggle_rect) =
+            Self::toggle_expand_btn_rect(query.mode, query.item_count, query.dpi)
+        {
+            if toggle_rect.contains(x, y) {
+                return HitTarget::ToggleExpandBtn;
+            }
+        }
+
+        let (btn_a, btn_b) = Self::footer_buttons(query);
+        if let Some((target, rect)) = btn_a {
+            if rect.contains(x, y) {
+                return target;
+            }
+        }
+        if let Some((target, rect)) = btn_b {
+            if rect.contains(x, y) {
+                return target;
+            }
+        }
+
+        if Self::header_rect(query.mode, query.dpi).contains(x, y) {
             return HitTarget::HeaderMove;
         }
 
-        if Self::list_body_rect(item_count, dpi).contains(x, y) {
-            let visible = Self::visible_row_range(scroll_offset, item_count);
-            for (vis_idx, abs_idx) in visible.enumerate() {
-                if Self::row_remove_btn_rect(vis_idx, dpi).contains(x, y) {
-                    return HitTarget::RowRemove(abs_idx);
-                }
-                if single_toggleable
-                    && item_count == 1
-                    && abs_idx == 0
-                    && Self::row_mode_toggle_rect(vis_idx, dpi).contains(x, y)
-                {
-                    return HitTarget::RowModeToggle(0);
+        if Self::list_body_rect(query.mode, query.dpi).contains(x, y) {
+            if query.mode == ShelfViewMode::ExpandedList {
+                let visible = Self::visible_row_range(query.scroll_offset, query.item_count);
+                for (vis_idx, abs_idx) in visible.enumerate() {
+                    if Self::row_remove_btn_rect(vis_idx, query.dpi).contains(x, y) {
+                        return HitTarget::RowRemove(abs_idx);
+                    }
+                    if query.single_toggleable
+                        && query.item_count == 1
+                        && abs_idx == 0
+                        && Self::row_mode_toggle_rect(vis_idx, query.dpi).contains(x, y)
+                    {
+                        return HitTarget::RowModeToggle(0);
+                    }
                 }
             }
             return HitTarget::ListBody;
@@ -283,6 +389,17 @@ impl LayoutEngine {
             x: desired_pos.x.clamp(rc_work.left, max_x),
             y: desired_pos.y.clamp(rc_work.top, max_y),
         }
+    }
+
+    /// Computes a centered origin for `card_px` inside `rc_work`.
+    pub fn center_in_work_area(card_px: SizeI, rc_work: WorkArea) -> PointI {
+        let work_w = (rc_work.right - rc_work.left).max(0);
+        let work_h = (rc_work.bottom - rc_work.top).max(0);
+        let desired = PointI {
+            x: rc_work.left + (work_w - card_px.width) / 2,
+            y: rc_work.top + (work_h - card_px.height) / 2,
+        };
+        Self::clamp_to_work_area(card_px, desired, rc_work)
     }
 
     /// Computes cursor-adjacent spawn coordinates with forward `16 px` logical offset,

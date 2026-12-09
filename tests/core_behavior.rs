@@ -3,19 +3,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use floater::core::layout::{
-    HitTarget, LayoutEngine, PointI, SizeI, WorkArea, CARD_WIDTH, EMPTY_BODY_HEIGHT, HEADER_HEIGHT,
-    MAX_VISIBLE_ROWS, OUTER_PADDING, ROW_HEIGHT,
+    HitTarget, LayoutEngine, LayoutQuery, PointI, SizeI, WorkArea, COMPACT_CORNER_RADIUS,
+    COMPACT_SIZE, EXPANDED_CORNER_RADIUS, EXPANDED_HEIGHT, EXPANDED_WIDTH, MAX_VISIBLE_ROWS,
 };
 use floater::core::model::{
-    fnv1a_64, format_size_bytes, normalized_image_key, normalized_text_key, normalized_url_key,
-    strip_extended_prefix_if_short, temp_filename_for_item, DropResult, ShelfItem, ShelfItemKind,
-    ShelfModel, TextDragMode, DUPLICATE_HIGHLIGHT_DURATION, MAX_STAGED_ITEMS,
+    fnv1a_64, format_batch_summary, format_size_bytes, normalized_image_key, normalized_text_key,
+    normalized_url_key, strip_extended_prefix_if_short, temp_filename_for_item, DropResult,
+    ShelfItem, ShelfItemKind, ShelfModel, TextDragMode, DUPLICATE_HIGHLIGHT_DURATION,
+    MAX_STAGED_ITEMS,
 };
 use floater::core::settings::{
     default_paste_hotkey, normalize_excluded_apps, HotkeyConfig, HotkeyModifier, SaveOutcome,
     SettingsError, SettingsV1, WindowPosition, SETTINGS_SCHEMA_VERSION,
 };
-use floater::core::state::{DeferredCmd, OutgoingDragGuard};
+use floater::core::state::{format_tray_tooltip, DeferredCmd, OutgoingDragGuard, ShelfViewMode};
 
 struct TempDirGuard {
     path: PathBuf,
@@ -301,80 +302,130 @@ fn outgoing_drag_guard_defers_commands_fifo_during_drag() {
 }
 
 #[test]
-fn layout_engine_card_size_scales_across_dpis() {
-    for dpi in [96_u32, 120, 168, 192] {
+fn layout_engine_card_size_and_radius_scale_across_dpis() {
+    for dpi in [96_u32, 120, 144, 168, 192] {
         let scale = dpi as f32 / 96.0;
-        let empty = LayoutEngine::card_size(0, dpi);
+        let compact = LayoutEngine::card_size(ShelfViewMode::CompactSquare, dpi);
         assert_eq!(
-            empty,
+            compact,
             SizeI {
-                width: (CARD_WIDTH * scale).round() as i32,
-                height: ((HEADER_HEIGHT + EMPTY_BODY_HEIGHT + 2.0 * OUTER_PADDING) * scale).round()
-                    as i32,
+                width: (COMPACT_SIZE * scale).round() as i32,
+                height: (COMPACT_SIZE * scale).round() as i32,
             }
         );
-
-        let three = LayoutEngine::card_size(3, dpi);
-        assert_eq!(
-            three.height,
-            ((HEADER_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * OUTER_PADDING) * scale).round() as i32
+        assert!(
+            (LayoutEngine::corner_radius(ShelfViewMode::CompactSquare, dpi)
+                - COMPACT_CORNER_RADIUS * scale)
+                .abs()
+                < 0.01
         );
 
-        let capped = LayoutEngine::card_size(20, dpi);
+        let expanded = LayoutEngine::card_size(ShelfViewMode::ExpandedList, dpi);
         assert_eq!(
-            capped.height,
-            ((HEADER_HEIGHT + 6.0 * ROW_HEIGHT + 2.0 * OUTER_PADDING) * scale).round() as i32
+            expanded,
+            SizeI {
+                width: (EXPANDED_WIDTH * scale).round() as i32,
+                height: (EXPANDED_HEIGHT * scale).round() as i32,
+            }
+        );
+        assert!(
+            (LayoutEngine::corner_radius(ShelfViewMode::ExpandedList, dpi)
+                - EXPANDED_CORNER_RADIUS * scale)
+                .abs()
+                < 0.01
         );
     }
 }
 
 #[test]
-fn layout_engine_hit_test_and_scroll_thumb() {
+fn layout_engine_expanded_hit_test_and_scroll_thumb() {
     let dpi = 192; // 2.0x scaling
+    let expanded_query = LayoutQuery {
+        mode: ShelfViewMode::ExpandedList,
+        scroll_offset: 3,
+        item_count: 10,
+        single_toggleable: false,
+        has_pending: false,
+        dpi,
+    };
+
+    let hide = LayoutEngine::hide_btn_rect(ShelfViewMode::ExpandedList, dpi);
     assert_eq!(
-        LayoutEngine::hit_test(20.0, 24.0, 0, 10, false, dpi),
-        HitTarget::KeepOpenBtn
-    );
-    assert_eq!(
-        LayoutEngine::hit_test(340.0, 24.0, 0, 10, false, dpi),
-        HitTarget::PasteBtn
-    );
-    assert_eq!(
-        LayoutEngine::hit_test(460.0, 24.0, 0, 10, false, dpi),
-        HitTarget::ClearAllBtn
-    );
-    assert_eq!(
-        LayoutEngine::hit_test(580.0, 24.0, 0, 10, false, dpi),
+        LayoutEngine::hit_test(hide.x + hide.w * 0.5, hide.y + hide.h * 0.5, expanded_query),
         HitTarget::HideBtn
     );
+
+    let pin = LayoutEngine::keep_open_btn_rect(ShelfViewMode::ExpandedList, dpi);
     assert_eq!(
-        LayoutEngine::hit_test(300.0, 24.0, 0, 10, false, dpi),
+        LayoutEngine::hit_test(pin.x + pin.w * 0.5, pin.y + pin.h * 0.5, expanded_query),
+        HitTarget::KeepOpenBtn
+    );
+
+    let toggle = LayoutEngine::toggle_expand_btn_rect(ShelfViewMode::ExpandedList, 10, dpi)
+        .expect("collapse button visible in ExpandedList");
+    assert_eq!(
+        LayoutEngine::hit_test(
+            toggle.x + toggle.w * 0.5,
+            toggle.y + toggle.h * 0.5,
+            expanded_query
+        ),
+        HitTarget::ToggleExpandBtn
+    );
+
+    // Free upper band hits HeaderMove.
+    assert_eq!(
+        LayoutEngine::hit_test(240.0, 44.0, expanded_query),
         HitTarget::HeaderMove
     );
 
-    // At scroll_offset = 3 and 2.0x DPI, row 0 remove button at x=290*2=580, y=(4+36+10+4)*2=108
-    // maps to absolute item index 3.
+    // Footer buttons in ExpandedList.
+    let (left, right) = LayoutEngine::footer_buttons(expanded_query);
+    let (left_target, left_rect) = left.expect("expanded paste button");
+    let (right_target, right_rect) = right.expect("expanded clear button");
+    assert_eq!(left_target, HitTarget::PasteBtn);
+    assert_eq!(right_target, HitTarget::ClearAllBtn);
     assert_eq!(
-        LayoutEngine::hit_test(580.0, 110.0, 3, 10, false, dpi),
+        LayoutEngine::hit_test(
+            left_rect.x + left_rect.w * 0.5,
+            left_rect.y + left_rect.h * 0.5,
+            expanded_query
+        ),
+        HitTarget::PasteBtn
+    );
+    assert_eq!(
+        LayoutEngine::hit_test(
+            right_rect.x + right_rect.w * 0.5,
+            right_rect.y + right_rect.h * 0.5,
+            expanded_query
+        ),
+        HitTarget::ClearAllBtn
+    );
+
+    // At scroll_offset = 3 and 2.0x DPI, visible row 0 maps to absolute item index 3.
+    let rm0 = LayoutEngine::row_remove_btn_rect(0, dpi);
+    assert_eq!(
+        LayoutEngine::hit_test(rm0.x + rm0.w * 0.5, rm0.y + rm0.h * 0.5, expanded_query),
         HitTarget::RowRemove(3)
     );
     assert_eq!(
-        LayoutEngine::hit_test(160.0, 110.0, 3, 10, false, dpi),
+        LayoutEngine::hit_test(160.0, 130.0, expanded_query),
         HitTarget::ListBody
     );
     assert_eq!(
-        LayoutEngine::hit_test(-10.0, 10.0, 3, 10, false, dpi),
+        LayoutEngine::hit_test(-10.0, 10.0, expanded_query),
         HitTarget::None
     );
     assert!((LayoutEngine::dpi_scale(0) - 1.0).abs() < 0.001);
-    assert!(LayoutEngine::list_body_rect(0, 96).h > 0.0);
+    assert!(LayoutEngine::list_body_rect(ShelfViewMode::ExpandedList, 96).h > 0.0);
     assert!(LayoutEngine::row_icon_rect(0, 96).w > 0.0);
     assert!(LayoutEngine::row_text_rect(0, 96).w > 0.0);
     assert!(LayoutEngine::row_size_rect(0, 96).w > 0.0);
 
-    assert_eq!(LayoutEngine::scroll_thumb_rect(0, 6, 96), None);
-    let top_thumb = LayoutEngine::scroll_thumb_rect(0, 12, 96).expect("thumb visible above 6");
-    let bottom_thumb = LayoutEngine::scroll_thumb_rect(6, 12, 96).expect("thumb visible at end");
+    // Max 5 visible rows in ExpandedList.
+    assert_eq!(MAX_VISIBLE_ROWS, 5);
+    assert_eq!(LayoutEngine::scroll_thumb_rect(0, 5, 96), None);
+    let top_thumb = LayoutEngine::scroll_thumb_rect(0, 12, 96).expect("thumb visible above 5");
+    let bottom_thumb = LayoutEngine::scroll_thumb_rect(7, 12, 96).expect("thumb visible at end");
     assert!(bottom_thumb.y > top_thumb.y);
     assert!((top_thumb.w - 4.0).abs() < 0.01);
 }
@@ -387,7 +438,7 @@ fn layout_engine_clamping_and_cursor_flip_spawn() {
         right: 1920,
         bottom: 1040,
     };
-    let card = LayoutEngine::card_size(4, 96);
+    let card = LayoutEngine::card_size(ShelfViewMode::CompactSquare, 96);
 
     // Normal cursor near top-left spawns +16 px down/right.
     let near_origin =
@@ -470,6 +521,25 @@ fn settings_validation_and_case_insensitive_hotkey_parsing() {
         };
         assert!(cfg.validate_and_parse().is_ok(), "key {key} should parse");
     }
+
+    assert_eq!(HotkeyConfig::default().display_label(), r"Win + \");
+    assert_eq!(default_paste_hotkey().display_label(), r"Win + Shift + \");
+    assert_eq!(
+        HotkeyConfig {
+            modifiers: vec!["ctrl".to_string(), "alt".to_string()],
+            vk: "s".to_string(),
+        }
+        .display_label(),
+        "Ctrl + Alt + S"
+    );
+    assert_eq!(
+        HotkeyConfig {
+            modifiers: vec![],
+            vk: "f10".to_string(),
+        }
+        .display_label(),
+        "F10"
+    );
 }
 
 #[test]
@@ -725,29 +795,166 @@ fn pending_image_resolution_failure_prune_and_clear_temp_items() {
 }
 
 #[test]
-fn layout_engine_paste_and_row_mode_toggle_hit_testing_across_dpis() {
+fn compact_square_hit_testing_and_auto_collapse_across_dpis() {
     for dpi in [96_u32, 144, 192] {
-        let paste = LayoutEngine::paste_btn_rect(dpi);
-        let px = paste.x + paste.w * 0.5;
-        let py = paste.y + paste.h * 0.5;
+        // 1. Empty CompactSquare: centered PasteBtn, no ToggleExpandBtn.
+        let empty_q = LayoutQuery {
+            mode: ShelfViewMode::CompactSquare,
+            scroll_offset: 0,
+            item_count: 0,
+            single_toggleable: false,
+            has_pending: false,
+            dpi,
+        };
         assert_eq!(
-            LayoutEngine::hit_test(px, py, 0, 0, false, dpi),
+            LayoutEngine::toggle_expand_btn_rect(ShelfViewMode::CompactSquare, 0, dpi),
+            None
+        );
+        let (btn_a, btn_b) = LayoutEngine::footer_buttons(empty_q);
+        let (target_a, rect_a) = btn_a.expect("empty square PasteBtn");
+        assert_eq!(target_a, HitTarget::PasteBtn);
+        assert!(btn_b.is_none());
+        assert_eq!(
+            LayoutEngine::hit_test(
+                rect_a.x + rect_a.w * 0.5,
+                rect_a.y + rect_a.h * 0.5,
+                empty_q
+            ),
             HitTarget::PasteBtn
         );
 
+        let hide = LayoutEngine::hide_btn_rect(ShelfViewMode::CompactSquare, dpi);
+        let pin = LayoutEngine::keep_open_btn_rect(ShelfViewMode::CompactSquare, dpi);
+        assert_eq!(
+            LayoutEngine::hit_test(hide.x + hide.w * 0.5, hide.y + hide.h * 0.5, empty_q),
+            HitTarget::HideBtn
+        );
+        assert_eq!(
+            LayoutEngine::hit_test(pin.x + pin.w * 0.5, pin.y + pin.h * 0.5, empty_q),
+            HitTarget::KeepOpenBtn
+        );
+        let hdr = LayoutEngine::header_rect(ShelfViewMode::CompactSquare, dpi);
+        assert_eq!(
+            LayoutEngine::hit_test(hdr.x + hdr.w * 0.5, hdr.y + hdr.h * 0.5, empty_q),
+            HitTarget::HeaderMove
+        );
+        let body = LayoutEngine::list_body_rect(ShelfViewMode::CompactSquare, dpi);
+        assert_eq!(
+            LayoutEngine::hit_test(body.x + body.w * 0.5, body.y + body.h * 0.5, empty_q),
+            HitTarget::ListBody
+        );
+
+        // 2. Pending CompactSquare: CancelPendingBtn + ToggleExpandBtn.
+        let pending_q = LayoutQuery {
+            mode: ShelfViewMode::CompactSquare,
+            scroll_offset: 0,
+            item_count: 1,
+            single_toggleable: false,
+            has_pending: true,
+            dpi,
+        };
+        let expand_rect =
+            LayoutEngine::toggle_expand_btn_rect(ShelfViewMode::CompactSquare, 1, dpi)
+                .expect("expand button shown when items >= 1");
+        assert_eq!(
+            LayoutEngine::hit_test(
+                expand_rect.x + expand_rect.w * 0.5,
+                expand_rect.y + expand_rect.h * 0.5,
+                pending_q
+            ),
+            HitTarget::ToggleExpandBtn
+        );
+        let (p_a, p_b) = LayoutEngine::footer_buttons(pending_q);
+        let (pt_a, pr_a) = p_a.expect("CancelPendingBtn");
+        assert_eq!(pt_a, HitTarget::CancelPendingBtn);
+        assert!(p_b.is_none());
+        assert_eq!(
+            LayoutEngine::hit_test(pr_a.x + pr_a.w * 0.5, pr_a.y + pr_a.h * 0.5, pending_q),
+            HitTarget::CancelPendingBtn
+        );
+
+        // 3. Single toggleable VirtualText/Url in CompactSquare: RowModeToggle(0) + ClearAllBtn.
+        let single_q = LayoutQuery {
+            mode: ShelfViewMode::CompactSquare,
+            scroll_offset: 0,
+            item_count: 1,
+            single_toggleable: true,
+            has_pending: false,
+            dpi,
+        };
+        let (s_a, s_b) = LayoutEngine::footer_buttons(single_q);
+        let (st_a, sr_a) = s_a.expect("RowModeToggle(0)");
+        let (st_b, sr_b) = s_b.expect("ClearAllBtn");
+        assert_eq!(st_a, HitTarget::RowModeToggle(0));
+        assert_eq!(st_b, HitTarget::ClearAllBtn);
+        assert_eq!(
+            LayoutEngine::hit_test(sr_a.x + sr_a.w * 0.5, sr_a.y + sr_a.h * 0.5, single_q),
+            HitTarget::RowModeToggle(0)
+        );
+        assert_eq!(
+            LayoutEngine::hit_test(sr_b.x + sr_b.w * 0.5, sr_b.y + sr_b.h * 0.5, single_q),
+            HitTarget::ClearAllBtn
+        );
+
+        // 4. Multi-item CompactSquare: PasteBtn + ClearAllBtn.
+        let multi_q = LayoutQuery {
+            mode: ShelfViewMode::CompactSquare,
+            scroll_offset: 0,
+            item_count: 3,
+            single_toggleable: false,
+            has_pending: false,
+            dpi,
+        };
+        let (m_a, m_b) = LayoutEngine::footer_buttons(multi_q);
+        let (mt_a, mr_a) = m_a.expect("PasteBtn");
+        let (mt_b, mr_b) = m_b.expect("ClearAllBtn");
+        assert_eq!(mt_a, HitTarget::PasteBtn);
+        assert_eq!(mt_b, HitTarget::ClearAllBtn);
+        assert_eq!(
+            LayoutEngine::hit_test(mr_a.x + mr_a.w * 0.5, mr_a.y + mr_a.h * 0.5, multi_q),
+            HitTarget::PasteBtn
+        );
+        assert_eq!(
+            LayoutEngine::hit_test(mr_b.x + mr_b.w * 0.5, mr_b.y + mr_b.h * 0.5, multi_q),
+            HitTarget::ClearAllBtn
+        );
+
+        // 5. ExpandedList RowModeToggle(0) + text/size rect reservation.
+        let expanded_single_q = LayoutQuery {
+            mode: ShelfViewMode::ExpandedList,
+            scroll_offset: 0,
+            item_count: 1,
+            single_toggleable: true,
+            has_pending: false,
+            dpi,
+        };
         let toggle = LayoutEngine::row_mode_toggle_rect(0, dpi);
         let tx = toggle.x + toggle.w * 0.5;
         let ty = toggle.y + toggle.h * 0.5;
         assert_eq!(
-            LayoutEngine::hit_test(tx, ty, 0, 1, true, dpi),
+            LayoutEngine::hit_test(tx, ty, expanded_single_q),
             HitTarget::RowModeToggle(0)
         );
         assert_eq!(
-            LayoutEngine::hit_test(tx, ty, 0, 1, false, dpi),
+            LayoutEngine::hit_test(
+                tx,
+                ty,
+                LayoutQuery {
+                    single_toggleable: false,
+                    ..expanded_single_q
+                }
+            ),
             HitTarget::ListBody
         );
         assert_eq!(
-            LayoutEngine::hit_test(tx, ty, 0, 2, true, dpi),
+            LayoutEngine::hit_test(
+                tx,
+                ty,
+                LayoutQuery {
+                    item_count: 2,
+                    ..expanded_single_q
+                }
+            ),
             HitTarget::ListBody
         );
 
@@ -759,6 +966,20 @@ fn layout_engine_paste_and_row_mode_toggle_hit_testing_across_dpis() {
         assert!(size_toggled.x > size_plain.x);
         assert!(size_toggled.w < size_plain.w);
     }
+
+    // ExpandedList auto-collapses to CompactSquare when empty.
+    assert_eq!(
+        ShelfViewMode::ExpandedList.normalize(0),
+        ShelfViewMode::CompactSquare
+    );
+    assert_eq!(
+        ShelfViewMode::ExpandedList.normalize(2),
+        ShelfViewMode::ExpandedList
+    );
+    assert_eq!(
+        ShelfViewMode::CompactSquare.normalize(2),
+        ShelfViewMode::CompactSquare
+    );
 }
 
 #[test]
@@ -854,8 +1075,59 @@ fn outgoing_drag_guard_queues_v1_1_deferred_commands() {
     guard.begin_outgoing_drag();
     assert_eq!(guard.enqueue_or_run(DeferredCmd::PasteFromClipboard), None);
     assert_eq!(guard.enqueue_or_run(DeferredCmd::ClearTempCache), None);
+    assert_eq!(guard.enqueue_or_run(DeferredCmd::ResetPosition), None);
     assert_eq!(
         guard.end_outgoing_drag(),
-        vec![DeferredCmd::PasteFromClipboard, DeferredCmd::ClearTempCache]
+        vec![
+            DeferredCmd::PasteFromClipboard,
+            DeferredCmd::ClearTempCache,
+            DeferredCmd::ResetPosition
+        ]
     );
+}
+
+#[test]
+fn model_summary_copy_only_pending_cancel_center_and_tooltip() {
+    let mut model = ShelfModel::new();
+    let now = Instant::now();
+    assert_eq!(format_batch_summary(model.items()), "");
+    assert!(!model.is_copy_only_batch());
+
+    model.add_item(make_item(r"C:\Work\photo.png", false, Some(2048)), now);
+    assert_eq!(format_batch_summary(model.items()), "photo.png");
+    assert!(!model.is_copy_only_batch());
+
+    model.add_item(make_pending_image_item(77), now);
+    assert_eq!(model.remove_pending_images(), 1);
+    assert!(!model.has_pending_items());
+
+    model.add_item(make_virtual_text_item("hello"), now);
+    assert!(model.is_copy_only_batch());
+    assert_eq!(format_batch_summary(model.items()), "2 items · 2.0 KB");
+
+    let work = WorkArea {
+        left: 100,
+        top: 50,
+        right: 2020,
+        bottom: 1130,
+    };
+    let card = LayoutEngine::card_size(ShelfViewMode::CompactSquare, 96);
+    assert_eq!(
+        LayoutEngine::center_in_work_area(card, work),
+        PointI {
+            x: 100 + (1920 - 220) / 2,
+            y: 50 + (1080 - 220) / 2,
+        }
+    );
+
+    let tip_default = format_tray_tooltip(r"Win + \", r"Win + Shift + \", 0, false, true);
+    assert_eq!(tip_default, r"Floater — Win + \ (Paste: Win + Shift + \)");
+
+    let tip_hidden_items = format_tray_tooltip(r"Win + \", r"Win + Shift + \", 3, false, false);
+    assert!(tip_hidden_items.contains("3 items staged"));
+    assert!(tip_hidden_items.contains("Shake: Off"));
+    assert!(tip_hidden_items.encode_utf16().count() < 127);
+
+    let tip_visible_items = format_tray_tooltip(r"Win + \", r"Win + Shift + \", 3, true, true);
+    assert_eq!(tip_visible_items, tip_default);
 }
