@@ -1,0 +1,6 @@
+/target/
+*.pdb
+*.log
+*.log.*
+settings.json
+settings.json.tmp
