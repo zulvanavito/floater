@@ -9,6 +9,7 @@ After **every** completed modification in this repository — including feature 
 1. **`CHANGELOG.md`**:
    - Add or update concise entries under `## [Unreleased]` (or under the new version header when cutting a release) grouped by `Added`, `Changed`, `Fixed`, or `Removed`.
    - Record concrete behavior, symbols, files, or limits that changed without inflating unverified claims.
+   - **User-Controlled Versioning:** Never invent, bump, or assign a release version number (in `Cargo.toml`, `CHANGELOG.md`, `BACKLOG.md`, or Git tags) on your own. Always ask and confirm the exact version number with the user first before cutting a release or recording a versioned header in `CHANGELOG.md`.
 2. **`BACKLOG.md`**:
    - Mark completed tasks as `[x]`, active tasks as `[-]` (when partially implemented), and add any newly identified follow-up items or deferred work to the appropriate roadmap track (`v1.1.x`, `v1.2`, or `v2.0`).
 
