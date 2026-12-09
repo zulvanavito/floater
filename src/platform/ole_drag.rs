@@ -21,8 +21,8 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
 use windows::Win32::System::Ole::{
-    IDropSource, IDropSource_Impl, OleDuplicateData, ReleaseStgMedium, CF_HDROP, DROPEFFECT,
-    DROPEFFECT_COPY, DROPEFFECT_MOVE,
+    IDropSource, IDropSource_Impl, OleDuplicateData, ReleaseStgMedium, CF_HDROP, CF_UNICODETEXT,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{
@@ -33,6 +33,17 @@ use windows_core::{implement, ComObject, Result};
 use floater::core::model::strip_extended_prefix_if_short;
 
 use crate::platform::lifecycle::log_warn;
+
+/// Outbound format-isolated payload handed to [`start_shelf_drag`].
+#[derive(Debug, Clone)]
+pub enum OutboundDragPayload {
+    SingleText(String),
+    SingleUrl(String),
+    Files {
+        paths: Arc<[PathBuf]>,
+        allow_move: bool,
+    },
+}
 
 /// Result of an outbound `SHDoDragDrop` loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,20 +126,22 @@ impl IEnumFORMATETC_Impl for FloaterEnumFormatEtc_Impl {
 
 #[implement(IDataObject)]
 struct FloaterDataObject {
-    paths: Arc<[PathBuf]>,
+    payload: OutboundDragPayload,
     cf_preferred_drop_effect: u16,
     cf_performed_drop_effect: u16,
     cf_logical_performed_drop_effect: u16,
+    cf_ineturl_w: u16,
     dynamic_store: RefCell<Vec<(FORMATETC, STGMEDIUM)>>,
 }
 
 impl FloaterDataObject {
-    fn new(paths: Arc<[PathBuf]>) -> Self {
+    fn new(payload: OutboundDragPayload) -> Self {
         Self {
-            paths,
+            payload,
             cf_preferred_drop_effect: register_cf(w!("Preferred DropEffect")),
             cf_performed_drop_effect: register_cf(w!("Performed DropEffect")),
             cf_logical_performed_drop_effect: register_cf(w!("Logical Performed DropEffect")),
+            cf_ineturl_w: register_cf(w!("UniformResourceLocatorW")),
             dynamic_store: RefCell::new(Vec::new()),
         }
     }
@@ -145,15 +158,36 @@ impl FloaterDataObject {
     }
 
     fn matches_static_hdrop(&self, fmt: &FORMATETC) -> bool {
-        fmt.cfFormat == CF_HDROP.0
+        matches!(self.payload, OutboundDragPayload::Files { .. })
+            && fmt.cfFormat == CF_HDROP.0
             && fmt.dwAspect == DVASPECT_CONTENT.0
             && (fmt.lindex == -1 || fmt.lindex == 0)
             && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0
     }
 
     fn matches_static_preferred(&self, fmt: &FORMATETC) -> bool {
-        self.cf_preferred_drop_effect != 0
+        matches!(self.payload, OutboundDragPayload::Files { .. })
+            && self.cf_preferred_drop_effect != 0
             && fmt.cfFormat == self.cf_preferred_drop_effect
+            && fmt.dwAspect == DVASPECT_CONTENT.0
+            && (fmt.lindex == -1 || fmt.lindex == 0)
+            && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0
+    }
+
+    fn matches_static_unicodetext(&self, fmt: &FORMATETC) -> bool {
+        matches!(
+            self.payload,
+            OutboundDragPayload::SingleText(_) | OutboundDragPayload::SingleUrl(_)
+        ) && fmt.cfFormat == CF_UNICODETEXT.0
+            && fmt.dwAspect == DVASPECT_CONTENT.0
+            && (fmt.lindex == -1 || fmt.lindex == 0)
+            && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0
+    }
+
+    fn matches_static_ineturl(&self, fmt: &FORMATETC) -> bool {
+        matches!(self.payload, OutboundDragPayload::SingleUrl(_))
+            && self.cf_ineturl_w != 0
+            && fmt.cfFormat == self.cf_ineturl_w
             && fmt.dwAspect == DVASPECT_CONTENT.0
             && (fmt.lindex == -1 || fmt.lindex == 0)
             && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0
@@ -186,12 +220,14 @@ impl IDataObject_Impl for FloaterDataObject_Impl {
         }
 
         if self.matches_static_hdrop(req) {
-            let hglobal = build_dropfiles_hglobal(&self.paths)?;
-            return Ok(STGMEDIUM {
-                tymed: TYMED_HGLOBAL.0 as u32,
-                u: STGMEDIUM_0 { hGlobal: hglobal },
-                pUnkForRelease: ManuallyDrop::new(None),
-            });
+            if let OutboundDragPayload::Files { paths, .. } = &self.payload {
+                let hglobal = build_dropfiles_hglobal(paths)?;
+                return Ok(STGMEDIUM {
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                    u: STGMEDIUM_0 { hGlobal: hglobal },
+                    pUnkForRelease: ManuallyDrop::new(None),
+                });
+            }
         }
 
         if self.matches_static_preferred(req) {
@@ -201,6 +237,31 @@ impl IDataObject_Impl for FloaterDataObject_Impl {
                 u: STGMEDIUM_0 { hGlobal: hglobal },
                 pUnkForRelease: ManuallyDrop::new(None),
             });
+        }
+
+        if self.matches_static_unicodetext(req) {
+            let text = match &self.payload {
+                OutboundDragPayload::SingleText(t) => t.as_str(),
+                OutboundDragPayload::SingleUrl(u) => u.as_str(),
+                OutboundDragPayload::Files { .. } => "",
+            };
+            let hglobal = build_wide_text_hglobal(text)?;
+            return Ok(STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: hglobal },
+                pUnkForRelease: ManuallyDrop::new(None),
+            });
+        }
+
+        if self.matches_static_ineturl(req) {
+            if let OutboundDragPayload::SingleUrl(url) = &self.payload {
+                let hglobal = build_wide_text_hglobal(url)?;
+                return Ok(STGMEDIUM {
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                    u: STGMEDIUM_0 { hGlobal: hglobal },
+                    pUnkForRelease: ManuallyDrop::new(None),
+                });
+            }
         }
 
         let store = self.dynamic_store.borrow();
@@ -224,7 +285,11 @@ impl IDataObject_Impl for FloaterDataObject_Impl {
         if req.dwAspect != DVASPECT_CONTENT.0 {
             return DV_E_FORMATETC;
         }
-        if self.matches_static_hdrop(req) || self.matches_static_preferred(req) {
+        if self.matches_static_hdrop(req)
+            || self.matches_static_preferred(req)
+            || self.matches_static_unicodetext(req)
+            || self.matches_static_ineturl(req)
+        {
             return S_OK;
         }
         if self
@@ -289,21 +354,53 @@ impl IDataObject_Impl for FloaterDataObject_Impl {
             return Err(E_NOTIMPL.into());
         }
 
-        let mut formats = vec![FORMATETC {
-            cfFormat: CF_HDROP.0,
-            ptd: ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as u32,
-        }];
-        if self.cf_preferred_drop_effect != 0 {
-            formats.push(FORMATETC {
-                cfFormat: self.cf_preferred_drop_effect,
-                ptd: ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL.0 as u32,
-            });
+        let mut formats = Vec::new();
+        match &self.payload {
+            OutboundDragPayload::Files { .. } => {
+                formats.push(FORMATETC {
+                    cfFormat: CF_HDROP.0,
+                    ptd: ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                });
+                if self.cf_preferred_drop_effect != 0 {
+                    formats.push(FORMATETC {
+                        cfFormat: self.cf_preferred_drop_effect,
+                        ptd: ptr::null_mut(),
+                        dwAspect: DVASPECT_CONTENT.0,
+                        lindex: -1,
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                    });
+                }
+            }
+            OutboundDragPayload::SingleText(_) => {
+                formats.push(FORMATETC {
+                    cfFormat: CF_UNICODETEXT.0,
+                    ptd: ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                });
+            }
+            OutboundDragPayload::SingleUrl(_) => {
+                formats.push(FORMATETC {
+                    cfFormat: CF_UNICODETEXT.0,
+                    ptd: ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                });
+                if self.cf_ineturl_w != 0 {
+                    formats.push(FORMATETC {
+                        cfFormat: self.cf_ineturl_w,
+                        ptd: ptr::null_mut(),
+                        dwAspect: DVASPECT_CONTENT.0,
+                        lindex: -1,
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                    });
+                }
+            }
         }
 
         for (fmt, _) in self.dynamic_store.borrow().iter() {
@@ -365,18 +462,24 @@ impl IDropSource_Impl for FloaterDropSource_Impl {
     }
 }
 
-/// Runs modal `SHDoDragDrop` over `paths` with a Windows Shell drag ghost bitmap.
+/// Runs modal `SHDoDragDrop` over `payload` with a Windows Shell drag ghost bitmap.
 pub fn start_shelf_drag(
     hwnd: HWND,
-    paths: Arc<[PathBuf]>,
+    payload: OutboundDragPayload,
     sh_drag_image: SHDRAGIMAGE,
 ) -> std::result::Result<DragOutcome, String> {
-    if paths.is_empty() {
-        free_drag_bitmap(sh_drag_image.hbmpDragImage);
-        return Ok(DragOutcome::Cancelled);
-    }
+    let allow_move = match &payload {
+        OutboundDragPayload::Files { paths, allow_move } => {
+            if paths.is_empty() {
+                free_drag_bitmap(sh_drag_image.hbmpDragImage);
+                return Ok(DragOutcome::Cancelled);
+            }
+            *allow_move
+        }
+        OutboundDragPayload::SingleText(_) | OutboundDragPayload::SingleUrl(_) => false,
+    };
 
-    let data_com = ComObject::new(FloaterDataObject::new(paths));
+    let data_com = ComObject::new(FloaterDataObject::new(payload));
     let data_iface: IDataObject = data_com.to_interface();
 
     let source_com = ComObject::new(FloaterDropSource::new());
@@ -405,12 +508,13 @@ pub fn start_shelf_drag(
             }
         }
 
-        let res = SHDoDragDrop(
-            hwnd,
-            &data_iface,
-            &source_iface,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE,
-        );
+        let allowed_effects = if allow_move {
+            DROPEFFECT_COPY | DROPEFFECT_MOVE
+        } else {
+            DROPEFFECT_COPY
+        };
+
+        let res = SHDoDragDrop(hwnd, &data_iface, &source_iface, allowed_effects);
 
         let Ok(out_effect) = res else {
             return Ok(DragOutcome::Cancelled);
@@ -420,9 +524,9 @@ pub fn start_shelf_drag(
         }
 
         let performed = data_com.resolve_performed_effect().unwrap_or(out_effect.0);
-        if (performed & DROPEFFECT_MOVE.0) != 0 {
+        if allow_move && (performed & DROPEFFECT_MOVE.0) != 0 {
             Ok(DragOutcome::DroppedMove)
-        } else if (performed & DROPEFFECT_COPY.0) != 0 {
+        } else if (performed & (DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0)) != 0 {
             Ok(DragOutcome::DroppedCopy)
         } else {
             Ok(DragOutcome::Cancelled)
@@ -507,6 +611,24 @@ fn build_dropfiles_hglobal(paths: &[PathBuf]) -> Result<HGLOBAL> {
         let dst_u16 = ptr.cast::<u8>().add(header_bytes).cast::<u16>();
         ptr::copy_nonoverlapping(wide_paths.as_ptr(), dst_u16, wide_paths.len());
 
+        let _ = GlobalUnlock(hglobal);
+        Ok(hglobal)
+    }
+}
+
+fn build_wide_text_hglobal(text: &str) -> Result<HGLOBAL> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let total_bytes = wide.len() * size_of::<u16>();
+
+    // SAFETY: Allocates moveable zeroed HGLOBAL and copies NUL-terminated UTF-16 text.
+    unsafe {
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)?;
+        let ptr = GlobalLock(hglobal);
+        if ptr.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
         let _ = GlobalUnlock(hglobal);
         Ok(hglobal)
     }

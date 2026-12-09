@@ -67,11 +67,47 @@ pub struct WindowPosition {
     pub monitor_dpi: u32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Default global hotkey (`Win + Shift + \`) for pasting clipboard items onto the shelf.
+pub fn default_paste_hotkey() -> HotkeyConfig {
+    HotkeyConfig {
+        modifiers: vec!["Win".to_string(), "Shift".to_string()],
+        vk: "VK_OEM_5".to_string(),
+    }
+}
+
+/// Normalizes process exclusion entries to lowercase `.exe` basenames, removing blanks/duplicates.
+pub fn normalize_excluded_apps(apps: &[String]) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(apps.len());
+    for raw in apps {
+        let base = raw
+            .trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !base.is_empty() && !normalized.contains(&base) {
+            normalized.push(base);
+        }
+    }
+    normalized
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsV1 {
     pub schema_version: u32,
     pub keep_open: bool,
+    #[serde(default = "default_true")]
+    pub shake_enabled: bool,
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
     pub hotkey: HotkeyConfig,
+    #[serde(default = "default_paste_hotkey")]
+    pub paste_hotkey: HotkeyConfig,
     pub last_position: Option<WindowPosition>,
 }
 
@@ -80,7 +116,10 @@ impl Default for SettingsV1 {
         Self {
             schema_version: SETTINGS_SCHEMA_VERSION,
             keep_open: false,
+            shake_enabled: true,
+            excluded_apps: Vec::new(),
             hotkey: HotkeyConfig::default(),
+            paste_hotkey: default_paste_hotkey(),
             last_position: None,
         }
     }
@@ -160,10 +199,31 @@ impl SettingsV1 {
     }
 
     /// Performs a read-modify-merge of `keep_open` and `last_position` while preserving
-    /// external user `hotkey` edits. Aborts cleanly if an existing disk file is invalid.
+    /// external user `hotkey`, `paste_hotkey`, `excluded_apps`, and `shake_enabled` edits.
+    /// Aborts cleanly if an existing disk file is invalid.
     pub fn save_merged_ui_state(
         path: &Path,
         keep_open: bool,
+        last_position: Option<WindowPosition>,
+    ) -> Result<SaveOutcome, SettingsError> {
+        Self::save_merged_fields(path, keep_open, None, last_position)
+    }
+
+    /// Performs a read-modify-merge of `keep_open`, `shake_enabled`, and `last_position` while
+    /// preserving `excluded_apps`, `hotkey`, and `paste_hotkey`. Aborts cleanly if invalid on disk.
+    pub fn save_merged_ui_and_shake_state(
+        path: &Path,
+        keep_open: bool,
+        shake_enabled: bool,
+        last_position: Option<WindowPosition>,
+    ) -> Result<SaveOutcome, SettingsError> {
+        Self::save_merged_fields(path, keep_open, Some(shake_enabled), last_position)
+    }
+
+    fn save_merged_fields(
+        path: &Path,
+        keep_open: bool,
+        shake_enabled: Option<bool>,
         last_position: Option<WindowPosition>,
     ) -> Result<SaveOutcome, SettingsError> {
         let mut merged = match fs::read_to_string(path) {
@@ -185,13 +245,16 @@ impl SettingsV1 {
         };
 
         merged.keep_open = keep_open;
+        if let Some(enabled) = shake_enabled {
+            merged.shake_enabled = enabled;
+        }
         merged.last_position = last_position;
         write_atomic_json(path, &merged)?;
         Ok(SaveOutcome::Saved)
     }
 
     fn parse_and_validate(raw: &str) -> Result<Self, SettingsError> {
-        let parsed: Self =
+        let mut parsed: Self =
             serde_json::from_str(raw).map_err(|err| SettingsError::Parse(err.to_string()))?;
 
         if parsed.schema_version != SETTINGS_SCHEMA_VERSION {
@@ -199,6 +262,8 @@ impl SettingsV1 {
         }
 
         parsed.hotkey.validate_and_parse()?;
+        parsed.paste_hotkey.validate_and_parse()?;
+        parsed.excluded_apps = normalize_excluded_apps(&parsed.excluded_apps);
         Ok(parsed)
     }
 }

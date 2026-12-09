@@ -7,12 +7,13 @@ use floater::core::layout::{
     MAX_VISIBLE_ROWS, OUTER_PADDING, ROW_HEIGHT,
 };
 use floater::core::model::{
-    format_size_bytes, strip_extended_prefix_if_short, DropResult, ShelfItem, ShelfModel,
-    DUPLICATE_HIGHLIGHT_DURATION, MAX_STAGED_ITEMS,
+    fnv1a_64, format_size_bytes, normalized_image_key, normalized_text_key, normalized_url_key,
+    strip_extended_prefix_if_short, temp_filename_for_item, DropResult, ShelfItem, ShelfItemKind,
+    ShelfModel, TextDragMode, DUPLICATE_HIGHLIGHT_DURATION, MAX_STAGED_ITEMS,
 };
 use floater::core::settings::{
-    HotkeyConfig, HotkeyModifier, SaveOutcome, SettingsError, SettingsV1, WindowPosition,
-    SETTINGS_SCHEMA_VERSION,
+    default_paste_hotkey, normalize_excluded_apps, HotkeyConfig, HotkeyModifier, SaveOutcome,
+    SettingsError, SettingsV1, WindowPosition, SETTINGS_SCHEMA_VERSION,
 };
 use floater::core::state::{DeferredCmd, OutgoingDragGuard};
 
@@ -68,6 +69,52 @@ fn make_item(path: &str, is_dir: bool, size_bytes: Option<u64>) -> ShelfItem {
         size_bytes,
         icon_key: (ext, is_dir),
         highlight_until: None,
+        kind: ShelfItemKind::LocalPath,
+    }
+}
+
+fn make_virtual_text_item(text: &str) -> ShelfItem {
+    ShelfItem {
+        display_name: text.to_string(),
+        raw_path: PathBuf::new(),
+        normalized_key: normalized_text_key(text),
+        is_dir: false,
+        size_bytes: Some(text.len() as u64),
+        icon_key: ("__text".to_string(), false),
+        highlight_until: None,
+        kind: ShelfItemKind::VirtualText {
+            text: text.to_string(),
+            mode: TextDragMode::Text,
+        },
+    }
+}
+
+fn make_virtual_url_item(url: &str) -> ShelfItem {
+    ShelfItem {
+        display_name: url.to_string(),
+        raw_path: PathBuf::new(),
+        normalized_key: normalized_url_key(url),
+        is_dir: false,
+        size_bytes: Some(url.len() as u64),
+        icon_key: ("__url".to_string(), false),
+        highlight_until: None,
+        kind: ShelfItemKind::VirtualUrl {
+            url: url.to_string(),
+            mode: TextDragMode::Text,
+        },
+    }
+}
+
+fn make_pending_image_item(job_id: u64) -> ShelfItem {
+    ShelfItem {
+        display_name: "Clipboard Image".to_string(),
+        raw_path: PathBuf::new(),
+        normalized_key: format!("pending:{job_id}"),
+        is_dir: false,
+        size_bytes: None,
+        icon_key: ("__pending".to_string(), false),
+        highlight_until: None,
+        kind: ShelfItemKind::PendingImage { job_id },
     }
 }
 
@@ -285,34 +332,38 @@ fn layout_engine_card_size_scales_across_dpis() {
 fn layout_engine_hit_test_and_scroll_thumb() {
     let dpi = 192; // 2.0x scaling
     assert_eq!(
-        LayoutEngine::hit_test(20.0, 24.0, 0, 10, dpi),
+        LayoutEngine::hit_test(20.0, 24.0, 0, 10, false, dpi),
         HitTarget::KeepOpenBtn
     );
     assert_eq!(
-        LayoutEngine::hit_test(460.0, 24.0, 0, 10, dpi),
+        LayoutEngine::hit_test(340.0, 24.0, 0, 10, false, dpi),
+        HitTarget::PasteBtn
+    );
+    assert_eq!(
+        LayoutEngine::hit_test(460.0, 24.0, 0, 10, false, dpi),
         HitTarget::ClearAllBtn
     );
     assert_eq!(
-        LayoutEngine::hit_test(580.0, 24.0, 0, 10, dpi),
+        LayoutEngine::hit_test(580.0, 24.0, 0, 10, false, dpi),
         HitTarget::HideBtn
     );
     assert_eq!(
-        LayoutEngine::hit_test(300.0, 24.0, 0, 10, dpi),
+        LayoutEngine::hit_test(300.0, 24.0, 0, 10, false, dpi),
         HitTarget::HeaderMove
     );
 
     // At scroll_offset = 3 and 2.0x DPI, row 0 remove button at x=290*2=580, y=(4+36+10+4)*2=108
     // maps to absolute item index 3.
     assert_eq!(
-        LayoutEngine::hit_test(580.0, 110.0, 3, 10, dpi),
+        LayoutEngine::hit_test(580.0, 110.0, 3, 10, false, dpi),
         HitTarget::RowRemove(3)
     );
     assert_eq!(
-        LayoutEngine::hit_test(160.0, 110.0, 3, 10, dpi),
+        LayoutEngine::hit_test(160.0, 110.0, 3, 10, false, dpi),
         HitTarget::ListBody
     );
     assert_eq!(
-        LayoutEngine::hit_test(-10.0, 10.0, 3, 10, dpi),
+        LayoutEngine::hit_test(-10.0, 10.0, 3, 10, false, dpi),
         HitTarget::None
     );
     assert!((LayoutEngine::dpi_scale(0) - 1.0).abs() < 0.001);
@@ -508,4 +559,303 @@ fn settings_save_creates_default_when_file_absent() {
     assert!(loaded.settings.keep_open);
     assert_eq!(loaded.settings.last_position, pos);
     assert_eq!(loaded.settings.hotkey, HotkeyConfig::default());
+}
+
+#[test]
+fn non_file_hashing_dedup_mode_toggle_and_temp_names() {
+    let text_a = "Hello Floater v1.1";
+    let text_b = "Hello Floater v1.2";
+    assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(
+        normalized_text_key(text_a),
+        format!("text:{:016x}", fnv1a_64(text_a.as_bytes()))
+    );
+    assert_ne!(normalized_text_key(text_a), normalized_text_key(text_b));
+    let url = "https://example.com/docs";
+    assert_eq!(
+        normalized_url_key(url),
+        format!("url:{:016x}", fnv1a_64(url.as_bytes()))
+    );
+    assert_eq!(normalized_image_key(0x00ab_cdef), "img:0000000000abcdef");
+
+    let text_kind = ShelfItemKind::VirtualText {
+        text: text_a.to_string(),
+        mode: TextDragMode::Text,
+    };
+    let url_kind = ShelfItemKind::VirtualUrl {
+        url: url.to_string(),
+        mode: TextDragMode::File,
+    };
+    assert_eq!(
+        temp_filename_for_item(&text_kind),
+        Some(format!("snippet-{:016x}.txt", fnv1a_64(text_a.as_bytes())))
+    );
+    assert_eq!(
+        temp_filename_for_item(&url_kind),
+        Some(format!("link-{:016x}.url", fnv1a_64(url.as_bytes())))
+    );
+    assert_eq!(temp_filename_for_item(&ShelfItemKind::LocalPath), None);
+
+    let mut model = ShelfModel::new();
+    let t0 = Instant::now();
+    assert_eq!(
+        model.add_item(make_virtual_text_item(text_a), t0),
+        DropResult::Added(0)
+    );
+    assert!(model.is_single_toggleable());
+
+    let t1 = t0 + Duration::from_millis(80);
+    assert_eq!(
+        model.add_item(make_virtual_text_item(text_a), t1),
+        DropResult::Duplicate(0)
+    );
+    assert_eq!(
+        model.items()[0].highlight_until,
+        Some(t1 + DUPLICATE_HIGHLIGHT_DURATION)
+    );
+
+    assert!(model.toggle_row_mode(0));
+    assert!(matches!(
+        model.items()[0].kind,
+        ShelfItemKind::VirtualText {
+            mode: TextDragMode::File,
+            ..
+        }
+    ));
+    assert!(model.toggle_row_mode(0));
+    assert!(matches!(
+        model.items()[0].kind,
+        ShelfItemKind::VirtualText {
+            mode: TextDragMode::Text,
+            ..
+        }
+    ));
+    assert!(!model.toggle_row_mode(1));
+
+    assert_eq!(
+        model.add_item(make_virtual_url_item(url), t1),
+        DropResult::Added(1)
+    );
+    assert!(!model.is_single_toggleable());
+    assert!(model.toggle_row_mode(1));
+    assert!(matches!(
+        model.items()[1].kind,
+        ShelfItemKind::VirtualUrl {
+            mode: TextDragMode::File,
+            ..
+        }
+    ));
+
+    assert_eq!(
+        model.add_item(make_item(r"C:\Work\keep.txt", false, Some(10)), t1),
+        DropResult::Added(2)
+    );
+    assert!(!model.toggle_row_mode(2));
+}
+
+#[test]
+fn pending_image_resolution_failure_prune_and_clear_temp_items() {
+    let mut model = ShelfModel::new();
+    let now = Instant::now();
+
+    model.add_item(make_item(r"C:\Work\local.txt", false, Some(42)), now);
+    model.add_item(make_virtual_text_item("keep me"), now);
+    model.add_item(make_virtual_url_item("https://floater.example"), now);
+    model.add_item(make_pending_image_item(101), now);
+    model.add_item(make_pending_image_item(102), now);
+
+    let existing_temp_path = PathBuf::from(r"C:\TempDrop\existing.png");
+    let temp_item = ShelfItem {
+        display_name: "existing.png".to_string(),
+        raw_path: existing_temp_path.clone(),
+        normalized_key: normalized_image_key(0x1111),
+        is_dir: false,
+        size_bytes: Some(512),
+        icon_key: ("png".to_string(), false),
+        highlight_until: None,
+        kind: ShelfItemKind::TempFile,
+    };
+    model.add_item(temp_item, now);
+
+    assert!(model.has_pending_items());
+    assert_eq!(model.active_temp_paths(), vec![existing_temp_path.clone()]);
+
+    // Resolving job 101 to an existing image hash collapses the duplicate pending row.
+    assert!(model.resolve_pending_image(
+        101,
+        PathBuf::from(r"C:\TempDrop\dup.png"),
+        512,
+        normalized_image_key(0x1111),
+    ));
+    assert_eq!(model.len(), 5);
+
+    // Resolving job 102 with a distinct hash turns it into a TempFile.
+    let resolved_path = PathBuf::from(r"C:\TempDrop\image-0000000000002222.png");
+    assert!(model.resolve_pending_image(
+        102,
+        resolved_path.clone(),
+        1024,
+        normalized_image_key(0x2222),
+    ));
+    assert!(!model.has_pending_items());
+    assert_eq!(
+        model.active_temp_paths(),
+        vec![resolved_path.clone(), existing_temp_path]
+    );
+
+    // Add another pending job and fail it.
+    model.add_item(make_pending_image_item(103), now);
+    assert!(model.has_pending_items());
+    assert!(model.fail_pending_image(103));
+    assert!(!model.fail_pending_image(103));
+    assert!(!model.has_pending_items());
+
+    // prune_missing must keep VirtualText, VirtualUrl, and PendingImage while checking paths.
+    model.add_item(make_pending_image_item(104), now);
+    let pruned = model.prune_missing(|p| p == resolved_path);
+    assert_eq!(pruned, 2); // local.txt and existing.png removed; virtual + pending + resolved kept
+    assert_eq!(model.len(), 4);
+
+    // remove_temp_items removes TempFile & PendingImage while keeping LocalPath & virtual items.
+    model.add_item(make_item(r"C:\Work\still_here.txt", false, Some(7)), now);
+    let removed_temp = model.remove_temp_items();
+    assert_eq!(removed_temp, 2);
+    assert_eq!(model.len(), 3);
+    assert!(model.active_temp_paths().is_empty());
+}
+
+#[test]
+fn layout_engine_paste_and_row_mode_toggle_hit_testing_across_dpis() {
+    for dpi in [96_u32, 144, 192] {
+        let paste = LayoutEngine::paste_btn_rect(dpi);
+        let px = paste.x + paste.w * 0.5;
+        let py = paste.y + paste.h * 0.5;
+        assert_eq!(
+            LayoutEngine::hit_test(px, py, 0, 0, false, dpi),
+            HitTarget::PasteBtn
+        );
+
+        let toggle = LayoutEngine::row_mode_toggle_rect(0, dpi);
+        let tx = toggle.x + toggle.w * 0.5;
+        let ty = toggle.y + toggle.h * 0.5;
+        assert_eq!(
+            LayoutEngine::hit_test(tx, ty, 0, 1, true, dpi),
+            HitTarget::RowModeToggle(0)
+        );
+        assert_eq!(
+            LayoutEngine::hit_test(tx, ty, 0, 1, false, dpi),
+            HitTarget::ListBody
+        );
+        assert_eq!(
+            LayoutEngine::hit_test(tx, ty, 0, 2, true, dpi),
+            HitTarget::ListBody
+        );
+
+        let text_plain = LayoutEngine::row_text_rect_for_row(0, false, dpi);
+        let text_toggled = LayoutEngine::row_text_rect_for_row(0, true, dpi);
+        let size_plain = LayoutEngine::row_size_rect_for_row(0, false, dpi);
+        let size_toggled = LayoutEngine::row_size_rect_for_row(0, true, dpi);
+        assert!(text_toggled.w < text_plain.w);
+        assert!(size_toggled.x > size_plain.x);
+        assert!(size_toggled.w < size_plain.w);
+    }
+}
+
+#[test]
+fn settings_v1_1_backward_compat_paste_hotkey_excluded_apps_and_shake_merge() {
+    let dir = TempDirGuard::new("settings_v11");
+    let path = dir.join("settings.json");
+
+    // Existing v1 JSON without shake_enabled, excluded_apps, or paste_hotkey loads cleanly.
+    let v1_json = r#"{
+  "schema_version": 1,
+  "keep_open": true,
+  "hotkey": { "modifiers": ["Win"], "vk": "VK_OEM_5" },
+  "last_position": null
+}"#;
+    fs::write(&path, v1_json).expect("write v1 json");
+    let loaded = SettingsV1::load_or_default(&path);
+    assert_eq!(loaded.warning, None);
+    assert!(loaded.settings.keep_open);
+    assert!(loaded.settings.shake_enabled);
+    assert!(loaded.settings.excluded_apps.is_empty());
+    assert_eq!(loaded.settings.paste_hotkey, default_paste_hotkey());
+
+    // Excluded apps normalize to deduplicated lowercase `.exe` basenames.
+    let normalized = normalize_excluded_apps(&[
+        r" C:\Games\Valorant.EXE ".to_string(),
+        "Photoshop.exe".to_string(),
+        "valorant.exe".to_string(),
+        "".to_string(),
+        "   /usr/local/bin/Blender.Exe".to_string(),
+    ]);
+    assert_eq!(
+        normalized,
+        vec![
+            "valorant.exe".to_string(),
+            "photoshop.exe".to_string(),
+            "blender.exe".to_string(),
+        ]
+    );
+
+    // Invalid paste_hotkey fails validation cleanly.
+    let invalid_paste = r#"{
+  "schema_version": 1,
+  "keep_open": false,
+  "shake_enabled": true,
+  "excluded_apps": ["Game.exe"],
+  "hotkey": { "modifiers": ["Win"], "vk": "VK_OEM_5" },
+  "paste_hotkey": { "modifiers": [], "vk": "V" },
+  "last_position": null
+}"#;
+    fs::write(&path, invalid_paste).expect("write invalid paste hotkey");
+    let bad_loaded = SettingsV1::load_or_default(&path);
+    assert!(matches!(
+        bad_loaded.warning,
+        Some(SettingsError::InvalidHotkey(_))
+    ));
+
+    // Read-modify-merge of keep_open + shake_enabled preserves excluded_apps, hotkey, paste_hotkey.
+    let custom_v11 = r#"{
+  "schema_version": 1,
+  "keep_open": false,
+  "shake_enabled": true,
+  "excluded_apps": ["photoshop.exe", "valorant.exe"],
+  "hotkey": { "modifiers": ["Ctrl", "Alt"], "vk": "F" },
+  "paste_hotkey": { "modifiers": ["Ctrl", "Shift"], "vk": "V" },
+  "last_position": null
+}"#;
+    fs::write(&path, custom_v11).expect("write custom v11");
+    let pos = Some(WindowPosition {
+        x: 120,
+        y: 240,
+        monitor_dpi: 144,
+    });
+    let outcome = SettingsV1::save_merged_ui_and_shake_state(&path, true, false, pos)
+        .expect("save merged shake state");
+    assert_eq!(outcome, SaveOutcome::Saved);
+
+    let reloaded = SettingsV1::load_or_default(&path);
+    assert_eq!(reloaded.warning, None);
+    assert!(reloaded.settings.keep_open);
+    assert!(!reloaded.settings.shake_enabled);
+    assert_eq!(
+        reloaded.settings.excluded_apps,
+        vec!["photoshop.exe", "valorant.exe"]
+    );
+    assert_eq!(reloaded.settings.hotkey.vk, "F");
+    assert_eq!(reloaded.settings.paste_hotkey.vk, "V");
+    assert_eq!(reloaded.settings.last_position, pos);
+}
+
+#[test]
+fn outgoing_drag_guard_queues_v1_1_deferred_commands() {
+    let mut guard = OutgoingDragGuard::new();
+    guard.begin_outgoing_drag();
+    assert_eq!(guard.enqueue_or_run(DeferredCmd::PasteFromClipboard), None);
+    assert_eq!(guard.enqueue_or_run(DeferredCmd::ClearTempCache), None);
+    assert_eq!(
+        guard.end_outgoing_drag(),
+        vec![DeferredCmd::PasteFromClipboard, DeferredCmd::ClearTempCache]
+    );
 }

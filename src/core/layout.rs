@@ -70,9 +70,11 @@ pub struct WorkArea {
 pub enum HitTarget {
     HeaderMove,
     KeepOpenBtn,
+    PasteBtn,
     ClearAllBtn,
     HideBtn,
     RowRemove(usize),
+    RowModeToggle(usize),
     ListBody,
     None,
 }
@@ -116,19 +118,23 @@ impl LayoutEngine {
     }
 
     pub fn keep_open_btn_rect(dpi: u32) -> RectF {
-        RectF::new(8.0, 10.0, 68.0, 24.0).scale(Self::dpi_scale(dpi))
+        RectF::new(8.0, 10.0, 58.0, 24.0).scale(Self::dpi_scale(dpi))
     }
 
     pub fn item_count_badge_rect(dpi: u32) -> RectF {
-        RectF::new(82.0, 10.0, 56.0, 24.0).scale(Self::dpi_scale(dpi))
+        RectF::new(70.0, 10.0, 56.0, 24.0).scale(Self::dpi_scale(dpi))
+    }
+
+    pub fn paste_btn_rect(dpi: u32) -> RectF {
+        RectF::new(162.0, 10.0, 54.0, 24.0).scale(Self::dpi_scale(dpi))
     }
 
     pub fn clear_all_btn_rect(dpi: u32) -> RectF {
-        RectF::new(224.0, 10.0, 52.0, 24.0).scale(Self::dpi_scale(dpi))
+        RectF::new(222.0, 10.0, 52.0, 24.0).scale(Self::dpi_scale(dpi))
     }
 
     pub fn hide_btn_rect(dpi: u32) -> RectF {
-        RectF::new(282.0, 10.0, 28.0, 24.0).scale(Self::dpi_scale(dpi))
+        RectF::new(280.0, 10.0, 30.0, 24.0).scale(Self::dpi_scale(dpi))
     }
 
     pub fn list_body_rect(item_count: usize, dpi: u32) -> RectF {
@@ -166,14 +172,32 @@ impl LayoutEngine {
             .scale(Self::dpi_scale(dpi))
     }
 
-    pub fn row_text_rect(vis_idx: usize, dpi: u32) -> RectF {
-        RectF::new(44.0, Self::row_y_logical(vis_idx), 176.0, ROW_HEIGHT)
+    pub fn row_mode_toggle_rect(vis_idx: usize, dpi: u32) -> RectF {
+        RectF::new(194.0, Self::row_y_logical(vis_idx) + 10.0, 42.0, 24.0)
             .scale(Self::dpi_scale(dpi))
     }
 
-    pub fn row_size_rect(vis_idx: usize, dpi: u32) -> RectF {
-        RectF::new(224.0, Self::row_y_logical(vis_idx), 54.0, ROW_HEIGHT)
+    pub fn row_text_rect_for_row(vis_idx: usize, single_toggleable: bool, dpi: u32) -> RectF {
+        let width = if single_toggleable { 146.0 } else { 176.0 };
+        RectF::new(44.0, Self::row_y_logical(vis_idx), width, ROW_HEIGHT)
             .scale(Self::dpi_scale(dpi))
+    }
+
+    pub fn row_size_rect_for_row(vis_idx: usize, single_toggleable: bool, dpi: u32) -> RectF {
+        let (x, width) = if single_toggleable {
+            (240.0, 38.0)
+        } else {
+            (224.0, 54.0)
+        };
+        RectF::new(x, Self::row_y_logical(vis_idx), width, ROW_HEIGHT).scale(Self::dpi_scale(dpi))
+    }
+
+    pub fn row_text_rect(vis_idx: usize, dpi: u32) -> RectF {
+        Self::row_text_rect_for_row(vis_idx, false, dpi)
+    }
+
+    pub fn row_size_rect(vis_idx: usize, dpi: u32) -> RectF {
+        Self::row_size_rect_for_row(vis_idx, false, dpi)
     }
 
     pub fn row_remove_btn_rect(vis_idx: usize, dpi: u32) -> RectF {
@@ -212,10 +236,14 @@ impl LayoutEngine {
         y: f32,
         scroll_offset: usize,
         item_count: usize,
+        single_toggleable: bool,
         dpi: u32,
     ) -> HitTarget {
         if Self::keep_open_btn_rect(dpi).contains(x, y) {
             return HitTarget::KeepOpenBtn;
+        }
+        if Self::paste_btn_rect(dpi).contains(x, y) {
+            return HitTarget::PasteBtn;
         }
         if Self::clear_all_btn_rect(dpi).contains(x, y) {
             return HitTarget::ClearAllBtn;
@@ -232,6 +260,13 @@ impl LayoutEngine {
             for (vis_idx, abs_idx) in visible.enumerate() {
                 if Self::row_remove_btn_rect(vis_idx, dpi).contains(x, y) {
                     return HitTarget::RowRemove(abs_idx);
+                }
+                if single_toggleable
+                    && item_count == 1
+                    && abs_idx == 0
+                    && Self::row_mode_toggle_rect(vis_idx, dpi).contains(x, y)
+                {
+                    return HitTarget::RowModeToggle(0);
                 }
             }
             return HitTarget::ListBody;
