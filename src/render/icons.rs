@@ -45,6 +45,19 @@ impl IconCache {
 
     /// Draws the cached or freshly extracted system icon sprite scaled into `dst`.
     pub fn draw_icon(&mut self, pixmap: &mut Pixmap, ext: &str, is_dir: bool, dst: RectF) {
+        self.draw_icon_rotated(pixmap, ext, is_dir, dst, 0.0);
+    }
+
+    /// Draws the cached or freshly extracted system icon sprite scaled into `dst` and rotated
+    /// around the destination rectangle center by `angle_deg`.
+    pub fn draw_icon_rotated(
+        &mut self,
+        pixmap: &mut Pixmap,
+        ext: &str,
+        is_dir: bool,
+        dst: RectF,
+        angle_deg: f32,
+    ) {
         let Some(sprite) = self.get_or_load(ext, is_dir) else {
             return;
         };
@@ -55,7 +68,11 @@ impl IconCache {
 
         let sx = dst.w / ICON_SPRITE_SIZE as f32;
         let sy = dst.h / ICON_SPRITE_SIZE as f32;
-        let transform = Transform::from_scale(sx, sy).post_translate(dst.x, dst.y);
+        let mut transform = Transform::from_scale(sx, sy).post_translate(dst.x, dst.y);
+        if angle_deg.abs() > 0.01 {
+            transform =
+                transform.post_rotate_at(angle_deg, dst.x + dst.w * 0.5, dst.y + dst.h * 0.5);
+        }
         let paint = PixmapPaint {
             quality: FilterQuality::Bilinear,
             ..PixmapPaint::default()
@@ -331,9 +348,9 @@ fn render_synthetic_badge(kind: &str) -> Option<Vec<u8>> {
     pixmap.fill(Color::TRANSPARENT);
 
     let (fill_rgba, stroke_rgba) = match kind {
-        "__text" => ([0x2B, 0x46, 0x66, 255], [0x58, 0x8E, 0xC9, 255]),
-        "__url" => ([0x20, 0x4E, 0x59, 255], [0x4C, 0xA8, 0xBD, 255]),
-        _ => ([0x4A, 0x3E, 0x24, 255], [0xC4, 0xA0, 0x4C, 255]),
+        "__text" => ([0x1E, 0x3A, 0x5F, 255], [0x38, 0xBD, 0xF8, 255]),
+        "__url" => ([0x13, 0x3B, 0x4A, 255], [0x22, 0xD3, 0xEE, 255]),
+        _ => ([0x1E, 0x29, 0x3B, 255], [0x38, 0xBD, 0xF8, 255]),
     };
 
     fill_badge_rounded_rect(&mut pixmap, 4.0, 4.0, 40.0, 40.0, 8.0, fill_rgba);
@@ -341,19 +358,19 @@ fn render_synthetic_badge(kind: &str) -> Option<Vec<u8>> {
 
     match kind {
         "__text" => {
-            let fg = [0xEB, 0xF3, 0xFF, 255];
+            let fg = [0xE0, 0xF2, 0xFE, 255];
             fill_badge_rounded_rect(&mut pixmap, 12.0, 14.0, 24.0, 4.0, 2.0, fg);
             fill_badge_rounded_rect(&mut pixmap, 12.0, 22.0, 24.0, 4.0, 2.0, fg);
             fill_badge_rounded_rect(&mut pixmap, 12.0, 30.0, 16.0, 4.0, 2.0, fg);
         }
         "__url" => {
-            let fg = [0xD8, 0xF5, 0xFA, 255];
+            let fg = [0xCF, 0xFA, 0xFE, 255];
             stroke_badge_rounded_rect(&mut pixmap, 10.0, 19.0, 12.0, 10.0, 5.0, 2.4, fg);
             stroke_badge_rounded_rect(&mut pixmap, 26.0, 19.0, 12.0, 10.0, 5.0, 2.4, fg);
             fill_badge_rounded_rect(&mut pixmap, 19.0, 22.8, 10.0, 2.4, 1.2, fg);
         }
         _ => {
-            let fg = [0xF3, 0xE4, 0xC0, 255];
+            let fg = [0x7D, 0xD3, 0xFC, 255];
             fill_badge_rounded_rect(&mut pixmap, 11.0, 21.0, 6.0, 6.0, 3.0, fg);
             fill_badge_rounded_rect(&mut pixmap, 21.0, 21.0, 6.0, 6.0, 3.0, fg);
             fill_badge_rounded_rect(&mut pixmap, 31.0, 21.0, 6.0, 6.0, 3.0, fg);

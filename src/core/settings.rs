@@ -58,6 +58,50 @@ impl HotkeyConfig {
 
         Ok(ParsedHotkey { modifiers, vk_code })
     }
+
+    /// Formats the hotkey as a compact human-readable shortcut label (e.g. `Win + \`).
+    pub fn display_label(&self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(self.modifiers.len() + 1);
+        for raw in &self.modifiers {
+            let formatted = match raw.trim().to_ascii_lowercase().as_str() {
+                "win" => "Win".to_string(),
+                "ctrl" => "Ctrl".to_string(),
+                "alt" => "Alt".to_string(),
+                "shift" => "Shift".to_string(),
+                other if !other.is_empty() => other.to_string(),
+                _ => continue,
+            };
+            if !parts.contains(&formatted) {
+                parts.push(formatted);
+            }
+        }
+
+        let trimmed_vk = self.vk.trim();
+        let upper_vk = trimmed_vk.to_ascii_uppercase();
+        let key_label = match upper_vk.as_str() {
+            "VK_OEM_1" => ";",
+            "VK_OEM_2" => "/",
+            "VK_OEM_3" => "`",
+            "VK_OEM_4" => "[",
+            "VK_OEM_5" => "\\",
+            "VK_OEM_6" => "]",
+            "VK_OEM_7" => "'",
+            "VK_OEM_8" => "OEM8",
+            "SPACE" => "Space",
+            "TAB" => "Tab",
+            "INSERT" => "Insert",
+            "DELETE" => "Delete",
+            "HOME" => "Home",
+            "END" => "End",
+            "PAGEUP" => "PageUp",
+            "PAGEDOWN" => "PageDown",
+            _ => upper_vk.as_str(),
+        };
+        if !key_label.is_empty() {
+            parts.push(key_label.to_string());
+        }
+        parts.join(" + ")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

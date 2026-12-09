@@ -13,8 +13,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{DragDetect, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    DragDetect, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
@@ -27,15 +30,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::ComObject;
 
-use floater::core::layout::{LayoutEngine, PointI, WorkArea, WHEEL_DELTA};
+use floater::core::layout::{HitTarget, LayoutEngine, LayoutQuery, PointI, WorkArea, WHEEL_DELTA};
 use floater::core::model::{
     fnv1a_64, normalized_image_key, normalized_text_key, normalized_url_key,
     temp_filename_for_item, DropResult, ShelfItem, ShelfItemKind, ShelfModel, TextDragMode,
     MAX_STAGED_ITEMS,
 };
 use floater::core::settings::{SaveOutcome, SettingsError, SettingsV1, WindowPosition};
-use floater::core::state::{DeferredCmd, OutgoingDragGuard};
+use floater::core::state::{
+    format_tray_tooltip, DeferredCmd, OutgoingDragGuard, PulseKind, ShelfViewMode,
+    BORDER_PULSE_DURATION,
+};
 
+use crate::platform::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::platform::hotkey::{HotkeyManager, HOTKEY_ID_PASTE, HOTKEY_ID_TOGGLE};
 use crate::platform::lifecycle::{
     log_error, log_info, log_warn, trim_working_set, WAKE_MESSAGE_NAME, WINDOW_CLASS_NAME,
@@ -54,8 +61,9 @@ use crate::platform::temp_drop::{
     TempDropWorker, TempJobOutcome,
 };
 use crate::platform::tray::{
-    TrayController, CMD_CLEAR_SHELF, CMD_CLEAR_TEMP_CACHE, CMD_EXIT, CMD_KEEP_OPEN, CMD_OPEN_LOGS,
-    CMD_OPEN_SETTINGS, CMD_PASTE_CLIPBOARD, CMD_RELOAD_SETTINGS, CMD_SHAKE_TOGGLE,
+    TrayController, TrayMenuState, CMD_CLEAR_SHELF, CMD_CLEAR_TEMP_CACHE, CMD_EXIT, CMD_KEEP_OPEN,
+    CMD_OPEN_LOGS, CMD_OPEN_SETTINGS, CMD_OPEN_TEMP_FOLDER, CMD_PASTE_CLIPBOARD,
+    CMD_RELOAD_SETTINGS, CMD_RESET_POSITION, CMD_SHAKE_TOGGLE, CMD_START_WITH_WINDOWS,
     CMD_TOGGLE_SHELF,
 };
 use crate::platform::{logs_dir_path, settings_file_path, temp_drop_dir_path, to_wide_null};
@@ -70,9 +78,12 @@ const WM_APP_SHAKE_TRIGGER: u32 = WM_APP + 5;
 const TIMER_HIGHLIGHT_EXPIRY: usize = 1;
 const TIMER_PRUNE_DELAY: usize = 2;
 const TIMER_TEMP_SWEEP: usize = 3;
+const TIMER_UI_FEEDBACK: usize = 4;
 const HIGHLIGHT_TIMER_MS: u32 = 100;
 const PRUNE_DELAY_MS: u32 = 300;
 const TEMP_SWEEP_INTERVAL_MS: u32 = 3_600_000;
+const UI_FEEDBACK_TIMER_MS: u32 = 40;
+const CLIPBOARD_EMPTY_DURATION: Duration = Duration::from_millis(1200);
 const SHAKE_SUPPRESS_LOG_THROTTLE: Duration = Duration::from_secs(5);
 
 /// Pure in-memory mutable STA UI state; never borrowed across synchronous Win32/COM calls.
@@ -80,9 +91,15 @@ pub struct AppState {
     pub model: ShelfModel,
     pub guard: OutgoingDragGuard,
     pub settings: SettingsV1,
+    pub view_mode: ShelfViewMode,
     pub pos: PointI,
     pub dpi: u32,
     pub drop_hover: bool,
+    pub hovered_target: HitTarget,
+    pub tracking_mouse_leave: bool,
+    pub border_pulse: Option<(PulseKind, Instant)>,
+    pub clipboard_empty_until: Option<Instant>,
+    pub pending_anim_start: Option<Instant>,
     pub header_dragging: bool,
     pub drag_start_screen: POINT,
     pub drag_start_window: PointI,
@@ -153,7 +170,7 @@ impl AppWindow {
             .last_position
             .map(|p| p.monitor_dpi.max(96))
             .unwrap_or(96);
-        let init_size = LayoutEngine::card_size(0, init_dpi);
+        let init_size = LayoutEngine::card_size(ShelfViewMode::CompactSquare, init_dpi);
 
         // SAFETY: Creates hidden WS_POPUP layered topmost non-activating tool window.
         let hwnd = unsafe {
@@ -192,9 +209,15 @@ impl AppWindow {
                 model: ShelfModel::new(),
                 guard: OutgoingDragGuard::new(),
                 settings: initial_settings.clone(),
+                view_mode: ShelfViewMode::CompactSquare,
                 pos: init_pos,
                 dpi: window_dpi,
                 drop_hover: false,
+                hovered_target: HitTarget::None,
+                tracking_mouse_leave: false,
+                border_pulse: None,
+                clipboard_empty_until: None,
+                pending_anim_start: None,
                 header_dragging: false,
                 drag_start_screen: POINT::default(),
                 drag_start_window: init_pos,
@@ -226,7 +249,17 @@ impl AppWindow {
                 .map_err(|err| format!("RegisterDragDrop failed: {err}"))?;
         }
 
-        let tray = TrayController::new(hwnd, WM_APP_TRAY_CALLBACK)?;
+        let tray = TrayController::new(
+            hwnd,
+            WM_APP_TRAY_CALLBACK,
+            format_tray_tooltip(
+                &initial_settings.hotkey.display_label(),
+                &initial_settings.paste_hotkey.display_label(),
+                0,
+                false,
+                initial_settings.shake_enabled,
+            ),
+        )?;
         if let Some(err) = startup_warning {
             let msg = format!("Using default settings because settings.json is invalid: {err}");
             log_warn(&msg);
@@ -334,12 +367,14 @@ pub fn set_drop_hover(ctx: &Rc<AppContext>, hover: bool) {
 
 pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> bool {
     let mut staged_or_dup = false;
+    let mut any_added = false;
+    let mut any_duplicate = false;
     let mut overflowed = false;
     let mut has_highlight = false;
     let mut error_notice: Option<(&'static str, String)> = None;
     let now = Instant::now();
 
-    let visible = {
+    let (visible, arm_feedback) = {
         let mut st = ctx.state.borrow_mut();
         let epoch = st.guard.clear_epoch;
 
@@ -382,9 +417,11 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                     match st.model.add_item(item, now) {
                         DropResult::Added(_) => {
                             staged_or_dup = true;
+                            any_added = true;
                         }
                         DropResult::Duplicate(_) => {
                             staged_or_dup = true;
+                            any_duplicate = true;
                             has_highlight = true;
                         }
                         DropResult::LimitReached => {
@@ -421,6 +458,7 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                     };
                     if matches!(st.model.add_item(dup_stub, now), DropResult::Duplicate(_)) {
                         staged_or_dup = true;
+                        any_duplicate = true;
                         has_highlight = true;
                     }
                 } else {
@@ -442,9 +480,13 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                                 kind: ShelfItemKind::TempFile,
                             };
                             match st.model.add_item(item, now) {
-                                DropResult::Added(_) => staged_or_dup = true,
+                                DropResult::Added(_) => {
+                                    staged_or_dup = true;
+                                    any_added = true;
+                                }
                                 DropResult::Duplicate(_) => {
                                     staged_or_dup = true;
+                                    any_duplicate = true;
                                     has_highlight = true;
                                 }
                                 DropResult::LimitReached => overflowed = true,
@@ -478,12 +520,14 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                     match st.model.add_item(item, now) {
                         DropResult::Added(_) => {
                             staged_or_dup = true;
+                            any_added = true;
                             if let Some(worker) = st.temp_worker.as_ref() {
                                 worker.enqueue_encode_dib(job_id, epoch, content_hash, dib_bytes);
                             }
                         }
                         DropResult::Duplicate(_) => {
                             staged_or_dup = true;
+                            any_duplicate = true;
                             has_highlight = true;
                         }
                         DropResult::LimitReached => {
@@ -522,9 +566,13 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                                 kind: ShelfItemKind::TempFile,
                             };
                             match st.model.add_item(item, now) {
-                                DropResult::Added(_) => staged_or_dup = true,
+                                DropResult::Added(_) => {
+                                    staged_or_dup = true;
+                                    any_added = true;
+                                }
                                 DropResult::Duplicate(_) => {
                                     staged_or_dup = true;
+                                    any_duplicate = true;
                                     has_highlight = true;
                                 }
                                 DropResult::LimitReached => {
@@ -556,9 +604,13 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                     },
                 };
                 match st.model.add_item(item, now) {
-                    DropResult::Added(_) => staged_or_dup = true,
+                    DropResult::Added(_) => {
+                        staged_or_dup = true;
+                        any_added = true;
+                    }
                     DropResult::Duplicate(_) => {
                         staged_or_dup = true;
+                        any_duplicate = true;
                         has_highlight = true;
                     }
                     DropResult::LimitReached => overflowed = true,
@@ -587,9 +639,13 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                     },
                 };
                 match st.model.add_item(item, now) {
-                    DropResult::Added(_) => staged_or_dup = true,
+                    DropResult::Added(_) => {
+                        staged_or_dup = true;
+                        any_added = true;
+                    }
                     DropResult::Duplicate(_) => {
                         staged_or_dup = true;
+                        any_duplicate = true;
                         has_highlight = true;
                     }
                     DropResult::LimitReached => overflowed = true,
@@ -597,7 +653,18 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
             }
         }
 
-        st.guard.visible
+        if any_added {
+            st.clipboard_empty_until = None;
+            st.border_pulse = Some((PulseKind::Added, now + BORDER_PULSE_DURATION));
+        } else if any_duplicate {
+            st.border_pulse = Some((PulseKind::Duplicate, now + BORDER_PULSE_DURATION));
+        }
+        if st.model.has_pending_items() {
+            st.pending_anim_start.get_or_insert(now);
+        }
+
+        let need_feedback_timer = st.border_pulse.is_some() || st.pending_anim_start.is_some();
+        (st.guard.visible, need_feedback_timer)
     };
 
     if overflowed {
@@ -611,11 +678,15 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
     }
 
     if staged_or_dup {
+        refresh_tray_tooltip(ctx);
         ctx.renderer.borrow_mut().mark_dirty();
         if has_highlight {
             arm_timer(ctx.hwnd, TIMER_HIGHLIGHT_EXPIRY, HIGHLIGHT_TIMER_MS);
         }
         if visible {
+            if arm_feedback {
+                arm_timer(ctx.hwnd, TIMER_UI_FEEDBACK, UI_FEEDBACK_TIMER_MS);
+            }
             resize_and_paint_visible(ctx);
         }
     }
@@ -678,7 +749,11 @@ fn dispatch_message(
             Some(LRESULT(0))
         }
         WM_MOUSEMOVE => {
-            handle_mouse_move(ctx, hwnd);
+            handle_mouse_move(ctx, hwnd, lparam);
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE => {
+            handle_mouse_leave(ctx);
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
@@ -742,24 +817,28 @@ fn dispatch_message(
     }
 }
 
+fn current_layout_query(st: &AppState) -> LayoutQuery {
+    LayoutQuery {
+        mode: st.view_mode,
+        scroll_offset: st.model.scroll_offset(),
+        item_count: st.model.len(),
+        single_toggleable: st.model.is_single_toggleable(),
+        has_pending: st.model.has_pending_items(),
+        dpi: st.dpi,
+    }
+}
+
 fn handle_left_button_down(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
     let x = ((lparam.0 & 0xFFFF) as i16) as f32;
     let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32;
 
     let target = {
         let st = ctx.state.borrow();
-        LayoutEngine::hit_test(
-            x,
-            y,
-            st.model.scroll_offset(),
-            st.model.len(),
-            st.model.is_single_toggleable(),
-            st.dpi,
-        )
+        LayoutEngine::hit_test(x, y, current_layout_query(&st))
     };
 
     match target {
-        floater::core::layout::HitTarget::HeaderMove => {
+        HitTarget::HeaderMove => {
             let mut cursor = POINT::default();
             // SAFETY: Screen coordinates for smooth relative window dragging.
             unsafe {
@@ -776,32 +855,79 @@ fn handle_left_button_down(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
                 let _ = SetCapture(hwnd);
             }
         }
-        floater::core::layout::HitTarget::KeepOpenBtn => {
+        HitTarget::KeepOpenBtn => {
             toggle_keep_open(ctx);
         }
-        floater::core::layout::HitTarget::PasteBtn => {
-            enqueue_command(ctx, DeferredCmd::PasteFromClipboard);
-        }
-        floater::core::layout::HitTarget::ClearAllBtn => {
-            enqueue_command(ctx, DeferredCmd::ClearAll);
-        }
-        floater::core::layout::HitTarget::HideBtn => {
-            hide_shelf(ctx);
-        }
-        floater::core::layout::HitTarget::RowRemove(abs_idx) => {
-            let visible = {
+        HitTarget::ToggleExpandBtn => {
+            let (changed, visible) = {
                 let mut st = ctx.state.borrow_mut();
-                if st.model.remove_at(abs_idx).is_some() {
-                    st.guard.bump_clear_epoch();
-                }
-                st.guard.visible
+                let next = match st.view_mode {
+                    ShelfViewMode::CompactSquare if !st.model.is_empty() => {
+                        ShelfViewMode::ExpandedList
+                    }
+                    _ => ShelfViewMode::CompactSquare,
+                };
+                let changed = next != st.view_mode;
+                st.view_mode = next;
+                st.hovered_target = HitTarget::None;
+                (changed, st.guard.visible)
             };
-            ctx.renderer.borrow_mut().mark_dirty();
-            if visible {
+            if changed && visible {
                 resize_and_paint_visible(ctx);
             }
         }
-        floater::core::layout::HitTarget::RowModeToggle(abs_idx) => {
+        HitTarget::PasteBtn => {
+            enqueue_command(ctx, DeferredCmd::PasteFromClipboard);
+        }
+        HitTarget::CancelPendingBtn => {
+            let (removed, visible) = {
+                let mut st = ctx.state.borrow_mut();
+                let removed = st.model.remove_pending_images();
+                if removed > 0 {
+                    st.guard.bump_clear_epoch();
+                    st.pending_anim_start = None;
+                    st.view_mode = st.view_mode.normalize(st.model.len());
+                    st.hovered_target = HitTarget::None;
+                }
+                (removed, st.guard.visible)
+            };
+            if removed > 0 {
+                refresh_tray_tooltip(ctx);
+                ctx.renderer.borrow_mut().mark_dirty();
+                if visible {
+                    resize_and_paint_visible(ctx);
+                }
+            }
+        }
+        HitTarget::ClearAllBtn => {
+            enqueue_command(ctx, DeferredCmd::ClearAll);
+        }
+        HitTarget::HideBtn => {
+            hide_shelf(ctx);
+        }
+        HitTarget::RowRemove(abs_idx) => {
+            let (removed, visible) = {
+                let mut st = ctx.state.borrow_mut();
+                let removed = st.model.remove_at(abs_idx).is_some();
+                if removed {
+                    st.guard.bump_clear_epoch();
+                    if !st.model.has_pending_items() {
+                        st.pending_anim_start = None;
+                    }
+                    st.view_mode = st.view_mode.normalize(st.model.len());
+                    st.hovered_target = HitTarget::None;
+                }
+                (removed, st.guard.visible)
+            };
+            if removed {
+                refresh_tray_tooltip(ctx);
+                ctx.renderer.borrow_mut().mark_dirty();
+                if visible {
+                    resize_and_paint_visible(ctx);
+                }
+            }
+        }
+        HitTarget::RowModeToggle(abs_idx) => {
             let (toggled, visible) = {
                 let mut st = ctx.state.borrow_mut();
                 (st.model.toggle_row_mode(abs_idx), st.guard.visible)
@@ -813,50 +939,103 @@ fn handle_left_button_down(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
                 }
             }
         }
-        floater::core::layout::HitTarget::ListBody => {
+        HitTarget::ListBody => {
             start_list_drag(ctx, hwnd);
         }
-        floater::core::layout::HitTarget::None => {}
+        HitTarget::None => {}
     }
 }
 
-fn handle_mouse_move(ctx: &Rc<AppContext>, hwnd: HWND) {
-    let next_pos = {
+fn handle_mouse_move(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
+    let x = ((lparam.0 & 0xFFFF) as i16) as f32;
+    let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32;
+
+    let (dragging_pos, hover_update) = {
         let mut st = ctx.state.borrow_mut();
-        if !st.header_dragging {
-            return;
+        if st.header_dragging {
+            let mut cursor = POINT::default();
+            // SAFETY: Reads current pointer screen position during captured window drag.
+            unsafe {
+                let _ = GetCursorPos(&mut cursor);
+            }
+            let dx = cursor.x - st.drag_start_screen.x;
+            let dy = cursor.y - st.drag_start_screen.y;
+            let next = PointI {
+                x: st.drag_start_window.x + dx,
+                y: st.drag_start_window.y + dy,
+            };
+            st.pos = next;
+            st.settings.last_position = Some(WindowPosition {
+                x: next.x,
+                y: next.y,
+                monitor_dpi: st.dpi,
+            });
+            (Some(next), None)
+        } else {
+            let need_track = !st.tracking_mouse_leave;
+            if need_track {
+                st.tracking_mouse_leave = true;
+            }
+            let next_target = LayoutEngine::hit_test(x, y, current_layout_query(&st));
+            let changed = st.hovered_target != next_target;
+            if changed {
+                st.hovered_target = next_target;
+            }
+            (None, Some((need_track, changed, st.guard.visible)))
         }
-        let mut cursor = POINT::default();
-        // SAFETY: Reads current pointer screen position during captured window drag.
-        unsafe {
-            let _ = GetCursorPos(&mut cursor);
-        }
-        let dx = cursor.x - st.drag_start_screen.x;
-        let dy = cursor.y - st.drag_start_screen.y;
-        let next = PointI {
-            x: st.drag_start_window.x + dx,
-            y: st.drag_start_window.y + dy,
-        };
-        st.pos = next;
-        st.settings.last_position = Some(WindowPosition {
-            x: next.x,
-            y: next.y,
-            monitor_dpi: st.dpi,
-        });
-        next
     };
 
-    // Borrow released prior to SetWindowPos to avoid synchronous WndProc re-entrancy.
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            next_pos.x,
-            next_pos.y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+    if let Some(next_pos) = dragging_pos {
+        // Borrow released prior to SetWindowPos to avoid synchronous WndProc re-entrancy.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                next_pos.x,
+                next_pos.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        return;
+    }
+
+    if let Some((need_track, changed, visible)) = hover_update {
+        if need_track {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: Registers one-shot WM_MOUSELEAVE notification for `hwnd`.
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        }
+        if changed && visible {
+            ctx.renderer.borrow_mut().mark_dirty();
+            repaint_if_visible(ctx);
+        }
+    }
+}
+
+fn handle_mouse_leave(ctx: &Rc<AppContext>) {
+    let (changed, visible) = {
+        let mut st = ctx.state.borrow_mut();
+        st.tracking_mouse_leave = false;
+        if st.hovered_target != HitTarget::None {
+            st.hovered_target = HitTarget::None;
+            (true, st.guard.visible)
+        } else {
+            (false, st.guard.visible)
+        }
+    };
+
+    if changed && visible {
+        ctx.renderer.borrow_mut().mark_dirty();
+        repaint_if_visible(ctx);
     }
 }
 
@@ -885,6 +1064,9 @@ fn handle_mouse_wheel(ctx: &Rc<AppContext>, wparam: WPARAM) {
     let delta = ((wparam.0 >> 16) as i16) as i32;
     let changed = {
         let mut st = ctx.state.borrow_mut();
+        if st.view_mode != ShelfViewMode::ExpandedList {
+            return;
+        }
         st.wheel_accum += delta;
         let mut steps = 0isize;
         while st.wheel_accum >= WHEEL_DELTA {
@@ -1002,6 +1184,8 @@ fn start_list_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
             DragOutcome::Cancelled => (keep_open, false, false, deferred),
             DragOutcome::DroppedCopy | DragOutcome::DroppedMove if !keep_open => {
                 st.model.clear();
+                st.view_mode = ShelfViewMode::CompactSquare;
+                st.pending_anim_start = None;
                 st.guard.reconcile_pending = false;
                 st.guard.bump_clear_epoch();
                 (false, true, false, deferred)
@@ -1076,6 +1260,45 @@ fn handle_timer(ctx: &Rc<AppContext>, hwnd: HWND, timer_id: usize) {
                 worker.enqueue_sweep(pinned);
             }
         }
+        TIMER_UI_FEEDBACK => {
+            let now = Instant::now();
+            let (need_repaint, keep_running) = {
+                let mut st = ctx.state.borrow_mut();
+                let mut expired = false;
+                if let Some((_, until)) = st.border_pulse {
+                    if now >= until {
+                        st.border_pulse = None;
+                        expired = true;
+                    }
+                }
+                if let Some(until) = st.clipboard_empty_until {
+                    if now >= until {
+                        st.clipboard_empty_until = None;
+                        expired = true;
+                    }
+                }
+                if !st.model.has_pending_items() && st.pending_anim_start.take().is_some() {
+                    expired = true;
+                }
+
+                let pulse_active = st.border_pulse.is_some();
+                let pending_active = st.pending_anim_start.is_some();
+                let keep = st.guard.visible
+                    && (pulse_active || pending_active || st.clipboard_empty_until.is_some());
+                let repaint = st.guard.visible && (pulse_active || pending_active || expired);
+                (repaint, keep)
+            };
+            if !keep_running {
+                // SAFETY: Kills UI animation timer once no transient feedback remains active.
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_UI_FEEDBACK);
+                }
+            }
+            if need_repaint {
+                ctx.renderer.borrow_mut().mark_dirty();
+                repaint_if_visible(ctx);
+            }
+        }
         _ => {}
     }
 }
@@ -1121,6 +1344,7 @@ fn handle_worker_results(ctx: &Rc<AppContext>) {
                                 .any(|missing| paths_equal_ci(missing, &path_str))
                         });
                         if st.model.len() != before {
+                            st.view_mode = st.view_mode.normalize(st.model.len());
                             changed = true;
                             size_changed = true;
                         }
@@ -1133,6 +1357,9 @@ fn handle_worker_results(ctx: &Rc<AppContext>) {
     };
 
     if changed {
+        if size_changed {
+            refresh_tray_tooltip(ctx);
+        }
         ctx.renderer.borrow_mut().mark_dirty();
         if visible {
             if size_changed {
@@ -1164,7 +1391,7 @@ fn handle_dpi_changed(ctx: &Rc<AppContext>, hwnd: HWND, wparam: WPARAM, lparam: 
             y: st.pos.y,
             monitor_dpi: new_dpi,
         });
-        let size = LayoutEngine::card_size(st.model.len(), new_dpi);
+        let size = LayoutEngine::card_size(st.view_mode, new_dpi);
         (st.pos, size, st.guard.visible)
     };
 
@@ -1205,12 +1432,16 @@ fn handle_tray_callback(ctx: &Rc<AppContext>, lparam: LPARAM) {
                 })
             };
             if let Some((visible, keep_open, shake_enabled, has_items)) = menu_info {
+                let start_with_windows = is_autostart_enabled();
                 TrayController::show_context_menu(
                     ctx.hwnd,
-                    visible,
-                    keep_open,
-                    shake_enabled,
-                    has_items,
+                    TrayMenuState {
+                        visible,
+                        keep_open,
+                        shake_enabled,
+                        start_with_windows,
+                        has_items,
+                    },
                 );
             }
         }
@@ -1224,8 +1455,10 @@ fn handle_menu_command(ctx: &Rc<AppContext>, hwnd: HWND, cmd_id: usize) {
         CMD_PASTE_CLIPBOARD => enqueue_command(ctx, DeferredCmd::PasteFromClipboard),
         CMD_KEEP_OPEN => toggle_keep_open(ctx),
         CMD_SHAKE_TOGGLE => toggle_shake_enabled(ctx),
+        CMD_START_WITH_WINDOWS => toggle_start_with_windows(ctx),
         CMD_CLEAR_SHELF => enqueue_command(ctx, DeferredCmd::ClearAll),
         CMD_CLEAR_TEMP_CACHE => enqueue_command(ctx, DeferredCmd::ClearTempCache),
+        CMD_RESET_POSITION => enqueue_command(ctx, DeferredCmd::ResetPosition),
         CMD_OPEN_SETTINGS => {
             if let Err(err) = SettingsV1::ensure_file_exists(&ctx.settings_path) {
                 log_warn(&format!("Failed creating default settings.json: {err}"));
@@ -1233,6 +1466,10 @@ fn handle_menu_command(ctx: &Rc<AppContext>, hwnd: HWND, cmd_id: usize) {
             TrayController::open_with_shell(hwnd, &ctx.settings_path);
         }
         CMD_RELOAD_SETTINGS => enqueue_command(ctx, DeferredCmd::ReloadSettings),
+        CMD_OPEN_TEMP_FOLDER => {
+            let _ = std::fs::create_dir_all(&ctx.temp_dir);
+            TrayController::open_with_shell(hwnd, &ctx.temp_dir);
+        }
         CMD_OPEN_LOGS => {
             let _ = std::fs::create_dir_all(&ctx.logs_dir);
             TrayController::open_with_shell(hwnd, &ctx.logs_dir);
@@ -1272,6 +1509,7 @@ fn handle_destroy(ctx: &Rc<AppContext>, hwnd: HWND) {
         let _ = KillTimer(hwnd, TIMER_HIGHLIGHT_EXPIRY);
         let _ = KillTimer(hwnd, TIMER_PRUNE_DELAY);
         let _ = KillTimer(hwnd, TIMER_TEMP_SWEEP);
+        let _ = KillTimer(hwnd, TIMER_UI_FEEDBACK);
         let _ = RevokeDragDrop(hwnd);
     }
 
@@ -1327,15 +1565,20 @@ fn execute_command(ctx: &Rc<AppContext>, cmd: DeferredCmd) {
             let visible = {
                 let mut st = ctx.state.borrow_mut();
                 st.model.clear();
+                st.view_mode = ShelfViewMode::CompactSquare;
+                st.pending_anim_start = None;
+                st.hovered_target = HitTarget::None;
                 st.guard.reconcile_pending = false;
                 st.guard.bump_clear_epoch();
                 st.guard.visible
             };
+            refresh_tray_tooltip(ctx);
             ctx.renderer.borrow_mut().mark_dirty();
             if visible {
                 resize_and_paint_visible(ctx);
             }
         }
+        DeferredCmd::ResetPosition => handle_reset_position(ctx),
         DeferredCmd::ReloadSettings => reload_settings_from_disk(ctx),
         DeferredCmd::PasteFromClipboard => handle_paste_from_clipboard(ctx),
         DeferredCmd::ClearTempCache => handle_clear_temp_cache(ctx),
@@ -1357,8 +1600,9 @@ fn show_shelf(ctx: &Rc<AppContext>, near_cursor: bool) {
         let _ = GetCursorPos(&mut cursor);
     }
 
-    let (pos, size) = {
+    let (pos, size, arm_feedback) = {
         let mut st = ctx.state.borrow_mut();
+        st.view_mode = st.view_mode.normalize(st.model.len());
         let ref_pt = if near_cursor {
             cursor
         } else {
@@ -1369,7 +1613,7 @@ fn show_shelf(ctx: &Rc<AppContext>, near_cursor: bool) {
         };
         let (mon_dpi, work_area) = monitor_metrics_for_point(ref_pt);
         st.dpi = mon_dpi;
-        let size = LayoutEngine::card_size(st.model.len(), mon_dpi);
+        let size = LayoutEngine::card_size(st.view_mode, mon_dpi);
         let pos = if near_cursor {
             LayoutEngine::spawn_position_near_cursor(
                 size,
@@ -1391,9 +1635,19 @@ fn show_shelf(ctx: &Rc<AppContext>, near_cursor: bool) {
 
         st.pos = pos;
         st.guard.visible = true;
-        (pos, size)
+        if st.model.has_pending_items() {
+            st.pending_anim_start.get_or_insert_with(Instant::now);
+        }
+        let arm = st.border_pulse.is_some()
+            || st.clipboard_empty_until.is_some()
+            || st.pending_anim_start.is_some();
+        (pos, size, arm)
     };
 
+    refresh_tray_tooltip(ctx);
+    if arm_feedback {
+        arm_timer(ctx.hwnd, TIMER_UI_FEEDBACK, UI_FEEDBACK_TIMER_MS);
+    }
     ctx.renderer.borrow_mut().mark_dirty();
     repaint_if_visible(ctx);
 
@@ -1412,15 +1666,21 @@ fn show_shelf(ctx: &Rc<AppContext>, near_cursor: bool) {
 }
 
 fn hide_shelf(ctx: &Rc<AppContext>) {
-    // Zero borrows held during ShowWindow(SW_HIDE).
+    // Zero borrows held during ShowWindow(SW_HIDE) and KillTimer.
     unsafe {
+        let _ = KillTimer(ctx.hwnd, TIMER_UI_FEEDBACK);
         let _ = ShowWindow(ctx.hwnd, SW_HIDE);
     }
     {
         let mut st = ctx.state.borrow_mut();
         st.guard.visible = false;
         st.drop_hover = false;
+        st.hovered_target = HitTarget::None;
+        st.tracking_mouse_leave = false;
+        st.border_pulse = None;
+        st.clipboard_empty_until = None;
     }
+    refresh_tray_tooltip(ctx);
     ctx.renderer.borrow_mut().release_buffers();
     trim_working_set();
 }
@@ -1428,7 +1688,8 @@ fn hide_shelf(ctx: &Rc<AppContext>) {
 fn resize_and_paint_visible(ctx: &Rc<AppContext>) {
     {
         let mut st = ctx.state.borrow_mut();
-        let size = LayoutEngine::card_size(st.model.len(), st.dpi);
+        st.view_mode = st.view_mode.normalize(st.model.len());
+        let size = LayoutEngine::card_size(st.view_mode, st.dpi);
         let (_, work_area) = monitor_metrics_for_point(POINT {
             x: st.pos.x,
             y: st.pos.y,
@@ -1450,35 +1711,67 @@ fn repaint_if_visible(ctx: &Rc<AppContext>) {
             break;
         }
 
+        let now = Instant::now();
         let snapshot = {
             let st = ctx.state.borrow();
             if !st.guard.visible {
                 None
             } else {
+                let pending_phase = st
+                    .pending_anim_start
+                    .map(|start| (now.duration_since(start).as_secs_f32() % 1.2) / 1.2)
+                    .unwrap_or(0.0);
+                let clipboard_empty = st.clipboard_empty_until.is_some_and(|until| now < until);
                 Some((
                     st.model.items().to_vec(),
+                    st.view_mode,
                     st.model.scroll_offset(),
                     st.settings.keep_open,
                     st.drop_hover,
+                    st.hovered_target,
+                    st.border_pulse,
+                    clipboard_empty,
+                    pending_phase,
+                    st.model.is_copy_only_batch(),
                     st.pos,
                     st.dpi,
                 ))
             }
         };
 
-        let Some((items, scroll_offset, keep_open, drop_hover, pos, dpi)) = snapshot else {
+        let Some((
+            items,
+            view_mode,
+            scroll_offset,
+            keep_open,
+            drop_hover,
+            hovered_target,
+            border_pulse,
+            clipboard_empty,
+            pending_phase,
+            copy_only,
+            pos,
+            dpi,
+        )) = snapshot
+        else {
             break;
         };
 
         // `ctx.state` is NOT borrowed across `paint_if_dirty` (`UpdateLayeredWindow` / `SHGetFileInfoW`).
         let paint_state = PaintState {
             items: &items,
+            view_mode,
             scroll_offset,
             keep_open,
             drop_hover,
+            hovered_target,
+            border_pulse,
+            clipboard_empty,
+            pending_phase,
+            copy_only,
             pos,
             dpi,
-            now: Instant::now(),
+            now,
         };
         if let Err(err) = renderer.paint_if_dirty(ctx.hwnd, &paint_state) {
             log_error(&err);
@@ -1512,6 +1805,16 @@ fn handle_paste_from_clipboard(ctx: &Rc<AppContext>) {
         }
         Ok(None) => {
             log_info("Clipboard paste ignored: no supported format available");
+            let visible = {
+                let mut st = ctx.state.borrow_mut();
+                st.clipboard_empty_until = Some(Instant::now() + CLIPBOARD_EMPTY_DURATION);
+                st.guard.visible
+            };
+            if visible {
+                arm_timer(ctx.hwnd, TIMER_UI_FEEDBACK, UI_FEEDBACK_TIMER_MS);
+                ctx.renderer.borrow_mut().mark_dirty();
+                repaint_if_visible(ctx);
+            }
             return;
         }
         Err(err) => {
@@ -1537,6 +1840,8 @@ fn handle_clear_temp_cache(ctx: &Rc<AppContext>) {
         let mut st = ctx.state.borrow_mut();
         let removed = st.model.remove_temp_items();
         st.guard.bump_clear_epoch();
+        st.pending_anim_start = None;
+        st.view_mode = st.view_mode.normalize(st.model.len());
         if let Some(worker) = st.temp_worker.as_ref() {
             worker.enqueue_clear_all_unlocked();
         }
@@ -1544,6 +1849,7 @@ fn handle_clear_temp_cache(ctx: &Rc<AppContext>) {
     };
 
     if removed > 0 {
+        refresh_tray_tooltip(ctx);
         ctx.renderer.borrow_mut().mark_dirty();
         if visible {
             resize_and_paint_visible(ctx);
@@ -1594,6 +1900,12 @@ fn handle_temp_worker_outcomes(ctx: &Rc<AppContext>) {
             }
         }
 
+        if changed {
+            if !st.model.has_pending_items() {
+                st.pending_anim_start = None;
+            }
+            st.view_mode = st.view_mode.normalize(st.model.len());
+        }
         st.guard.visible
     };
 
@@ -1602,6 +1914,7 @@ fn handle_temp_worker_outcomes(ctx: &Rc<AppContext>) {
     }
 
     if changed {
+        refresh_tray_tooltip(ctx);
         ctx.renderer.borrow_mut().mark_dirty();
         if visible {
             resize_and_paint_visible(ctx);
@@ -1818,6 +2131,62 @@ fn toggle_shake_enabled(ctx: &Rc<AppContext>) {
 
     let final_shake = ctx.state.borrow().settings.shake_enabled;
     persist_ui_and_shake_state(&ctx.settings_path, keep_open, final_shake, last_position);
+    refresh_tray_tooltip(ctx);
+}
+
+fn handle_reset_position(ctx: &Rc<AppContext>) {
+    let mut cursor = POINT::default();
+    // SAFETY: Reads pointer monitor so Reset Shelf Position centers on the active screen.
+    unsafe {
+        let _ = GetCursorPos(&mut cursor);
+    }
+    let (mon_dpi, work_area) = monitor_metrics_for_point(cursor);
+
+    let (visible, keep_open, shake_enabled) = {
+        let mut st = ctx.state.borrow_mut();
+        let size = LayoutEngine::card_size(st.view_mode, mon_dpi);
+        let centered = LayoutEngine::center_in_work_area(size, work_area);
+        st.dpi = mon_dpi;
+        st.pos = centered;
+        st.settings.last_position = None;
+        (
+            st.guard.visible,
+            st.settings.keep_open,
+            st.settings.shake_enabled,
+        )
+    };
+
+    persist_ui_and_shake_state(&ctx.settings_path, keep_open, shake_enabled, None);
+    if visible {
+        ctx.renderer.borrow_mut().mark_dirty();
+        repaint_if_visible(ctx);
+    }
+}
+
+fn refresh_tray_tooltip(ctx: &Rc<AppContext>) {
+    let (tip, mut tray) = {
+        let mut st = ctx.state.borrow_mut();
+        let tip = format_tray_tooltip(
+            &st.settings.hotkey.display_label(),
+            &st.settings.paste_hotkey.display_label(),
+            st.model.len(),
+            st.guard.visible,
+            st.settings.shake_enabled,
+        );
+        (tip, st.tray.take())
+    };
+    if let Some(ref mut t) = tray {
+        t.update_tooltip(tip);
+    }
+    ctx.state.borrow_mut().tray = tray;
+}
+
+fn toggle_start_with_windows(ctx: &Rc<AppContext>) {
+    let target = !is_autostart_enabled();
+    if let Err(err) = set_autostart_enabled(target) {
+        log_warn(&err);
+        TrayController::show_warning_balloon_on_hwnd(ctx.hwnd, "Floater Autostart Error", &err);
+    }
 }
 
 fn reload_settings_from_disk(ctx: &Rc<AppContext>) {
@@ -1850,7 +2219,7 @@ fn reload_settings_from_disk(ctx: &Rc<AppContext>) {
         .map(|hk| hk.reload(HOTKEY_ID_PASTE, &outcome.settings.paste_hotkey))
         .unwrap_or(Ok(()));
 
-    let needs_spawn_hook = {
+    let (needs_spawn_hook, next_tooltip, mut tray) = {
         let mut st = ctx.state.borrow_mut();
         st.hotkey = hotkey;
         if toggle_res.is_ok() {
@@ -1862,8 +2231,25 @@ fn reload_settings_from_disk(ctx: &Rc<AppContext>) {
         st.settings.keep_open = outcome.settings.keep_open;
         st.settings.shake_enabled = outcome.settings.shake_enabled;
         st.settings.excluded_apps = outcome.settings.excluded_apps;
-        st.settings.shake_enabled && st.mouse_hook.is_none()
+        let tip = format_tray_tooltip(
+            &st.settings.hotkey.display_label(),
+            &st.settings.paste_hotkey.display_label(),
+            st.model.len(),
+            st.guard.visible,
+            st.settings.shake_enabled,
+        );
+        let tray = st.tray.take();
+        (
+            st.settings.shake_enabled && st.mouse_hook.is_none(),
+            tip,
+            tray,
+        )
     };
+
+    if let Some(ref mut t) = tray {
+        t.update_tooltip(next_tooltip);
+    }
+    ctx.state.borrow_mut().tray = tray;
 
     if needs_spawn_hook {
         match MouseHookThread::spawn(ctx.hwnd, WM_APP_SHAKE_TRIGGER) {
@@ -1916,6 +2302,9 @@ fn flush_local_prune_if_needed(ctx: &Rc<AppContext>) {
                 true
             }
         });
+        if pruned > 0 {
+            st.view_mode = st.view_mode.normalize(st.model.len());
+        }
         pruned > 0
     };
 
@@ -1924,6 +2313,7 @@ fn flush_local_prune_if_needed(ctx: &Rc<AppContext>) {
         let _ = KillTimer(ctx.hwnd, TIMER_PRUNE_DELAY);
     }
     if should_kill_timer {
+        refresh_tray_tooltip(ctx);
         ctx.renderer.borrow_mut().mark_dirty();
     }
 }

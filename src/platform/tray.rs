@@ -30,26 +30,55 @@ pub const CMD_EXIT: usize = 1007;
 pub const CMD_PASTE_CLIPBOARD: usize = 1008;
 pub const CMD_SHAKE_TOGGLE: usize = 1009;
 pub const CMD_CLEAR_TEMP_CACHE: usize = 1010;
+pub const CMD_START_WITH_WINDOWS: usize = 1011;
+pub const CMD_OPEN_TEMP_FOLDER: usize = 1012;
+pub const CMD_RESET_POSITION: usize = 1013;
+
+/// Snapshot of checked/visible menu item states rendered in the tray context menu.
+#[derive(Debug, Clone, Copy)]
+pub struct TrayMenuState {
+    pub visible: bool,
+    pub keep_open: bool,
+    pub shake_enabled: bool,
+    pub start_with_windows: bool,
+    pub has_items: bool,
+}
 
 /// Manages the system tray icon, `TaskbarCreated` recovery, context menu, and balloons.
 pub struct TrayController {
     hwnd: HWND,
     callback_msg: u32,
     hicon: HICON,
+    tooltip: String,
     added: bool,
 }
 
 impl TrayController {
-    pub fn new(hwnd: HWND, callback_msg: u32) -> Result<Self, String> {
+    pub fn new(hwnd: HWND, callback_msg: u32, tooltip: String) -> Result<Self, String> {
         let hicon = load_embedded_tray_icon()?;
         let mut controller = Self {
             hwnd,
             callback_msg,
             hicon,
+            tooltip,
             added: false,
         };
         controller.add_icon()?;
         Ok(controller)
+    }
+
+    pub fn update_tooltip(&mut self, tooltip: String) {
+        self.tooltip = tooltip;
+        if !self.added {
+            return;
+        }
+        let mut nid = self.base_nid();
+        nid.uFlags = NIF_TIP;
+        copy_wide_fixed(&mut nid.szTip, &self.tooltip);
+        // SAFETY: Valid initialized NOTIFYICONDATAW bound to `self.hwnd`.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 
     pub fn readd_after_taskbar_created(&mut self) -> Result<(), String> {
@@ -77,34 +106,21 @@ impl TrayController {
         Self::show_warning_balloon_on_hwnd(self.hwnd, title, body);
     }
 
-    pub fn show_context_menu(
-        hwnd: HWND,
-        visible: bool,
-        keep_open: bool,
-        shake_enabled: bool,
-        has_items: bool,
-    ) {
+    pub fn show_context_menu(hwnd: HWND, state: TrayMenuState) {
         // SAFETY: Standard Win32 popup tray menu sequence with SetForegroundWindow + WM_NULL.
         unsafe {
             let Ok(hmenu) = CreatePopupMenu() else {
                 return;
             };
 
-            let toggle_label = if visible {
+            let toggle_label = if state.visible {
                 w!("Hide Shelf")
             } else {
                 w!("Show Shelf")
             };
-            let keep_flags = if keep_open {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            };
-            let shake_flags = if shake_enabled {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            };
+            let keep_flags = check_flag(state.keep_open);
+            let shake_flags = check_flag(state.shake_enabled);
+            let autostart_flags = check_flag(state.start_with_windows);
 
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_SHELF, toggle_label);
             let _ = AppendMenuW(
@@ -115,7 +131,13 @@ impl TrayController {
             );
             let _ = AppendMenuW(hmenu, keep_flags, CMD_KEEP_OPEN, w!("Keep-Open"));
             let _ = AppendMenuW(hmenu, shake_flags, CMD_SHAKE_TOGGLE, w!("Shake to Show"));
-            if has_items {
+            let _ = AppendMenuW(
+                hmenu,
+                autostart_flags,
+                CMD_START_WITH_WINDOWS,
+                w!("Start with Windows"),
+            );
+            if state.has_items {
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_CLEAR_SHELF, w!("Clear Shelf"));
             }
             let _ = AppendMenuW(
@@ -124,9 +146,21 @@ impl TrayController {
                 CMD_CLEAR_TEMP_CACHE,
                 w!("Clear Temp Cache"),
             );
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_RESET_POSITION,
+                w!("Reset Shelf Position"),
+            );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_SETTINGS, w!("Open Settings"));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_RELOAD_SETTINGS, w!("Reload Settings"));
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_OPEN_TEMP_FOLDER,
+                w!("Open TempDrop Folder"),
+            );
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_LOGS, w!("Open Log Folder"));
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_EXIT, w!("Exit"));
@@ -179,7 +213,7 @@ impl TrayController {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = self.callback_msg;
         nid.hIcon = self.hicon;
-        copy_wide_fixed(&mut nid.szTip, "Floater — Drag & Drop Shelf (Win + \\)");
+        copy_wide_fixed(&mut nid.szTip, &self.tooltip);
 
         // SAFETY: `self.hwnd` is valid and `self.hicon` remains owned until Drop.
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
@@ -232,6 +266,14 @@ fn load_embedded_tray_icon() -> Result<HICON, String> {
         )
         .map_err(|err| format!("LoadImageW(tray icon) failed: {err}"))?;
         Ok(HICON(handle.0))
+    }
+}
+
+fn check_flag(checked: bool) -> windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS {
+    if checked {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
     }
 }
 
