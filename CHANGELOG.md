@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Restructured [README.md](README.md) following the `paperclipai/paperclip` layout: centered hero header with badges and quick links, 3-step summary table, `"Works with"` grid, `"Floater is right for you if"` checklist, Four Pillars table, 3-column HTML Features grid, Problems Solved & Why Floater is Special tables, ASCII architecture diagram + `"The Systems"` breakdown, `"What Floater is not"` section, Quickstart/Tray/Configuration guide, FAQ, Development commands, and Roadmap preview.
+
 ## [1.0.0] - 2026-12-10
 
 ### Added

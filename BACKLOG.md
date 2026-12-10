@@ -13,6 +13,7 @@ Low-risk daily usability and distribution improvements on top of `v1.1.0`:
 - [x] **GitHub Actions CI & Automated Release Workflow:** Configure `.github/workflows/ci.yml` and `.github/workflows/release.yml` to run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, and publish `floater-<tag>-windows-x64.{exe,zip}` + `SHA256SUMS.txt` on `v*` tags.
 - [x] **Windows Installers (NSIS + WiX MSI) & GitHub Release Installer Assets:** Add `installer/floater.nsi` (NSIS), `installer/floater.wxs` (WiX Toolset v3.14), and `scripts/build-installer.ps1` for per-user Windows 10/11 setup/uninstall (`floater-<tag>-windows-x64-setup.exe` & `floater-<tag>-windows-x64.msi`) and publish them automatically on GitHub Releases alongside portable builds and `SHA256SUMS.txt`.
 - [x] **Minor UX & Diagnostic Polish:** Reflect active summon/paste hotkeys dynamically in the tray tooltip and add an **Open TempDrop Folder** menu shortcut.
+- [x] **README Overhaul (Paperclip-Style Structure):** Restructure [README.md](README.md) with centered hero/badges, 3-step workflow table, `"Works with"` matrix, Four Pillars, 3-column Feature grid, `"Without vs. With"` comparison, ASCII architecture diagram + subsystem table, FAQ, and Roadmap preview.
 
 ## UI/UX Refresh — Dropover Pure Square & Icon-Aligned Polish (Option A)
 Squircle-inspired visual overhaul matching [assets/floater.png](assets/floater.png) and the rounded-square Dropover layout (pure-CPU `tiny-skia`, dark-only palette, `< 30 MB` Working Set, `WS_EX_NOACTIVATE`):
