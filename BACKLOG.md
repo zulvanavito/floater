@@ -11,6 +11,7 @@ Low-risk daily usability and distribution improvements on top of `v1.1.0`:
 
 - [x] **Tray Toggle "Start with Windows":** Add tray menu entry to register/unregister the active executable path in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`src/platform/autostart.rs`) without requiring manual `shell:startup` shortcut setup.
 - [x] **GitHub Actions CI & Automated Release Workflow:** Configure `.github/workflows/ci.yml` and `.github/workflows/release.yml` to run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, and publish `floater-<tag>-windows-x64.{exe,zip}` + `SHA256SUMS.txt` on `v*` tags.
+- [x] **Windows Installers (NSIS + WiX MSI) & GitHub Release Installer Assets:** Add `installer/floater.nsi` (NSIS), `installer/floater.wxs` (WiX Toolset v3.14), and `scripts/build-installer.ps1` for per-user Windows 10/11 setup/uninstall (`floater-<tag>-windows-x64-setup.exe` & `floater-<tag>-windows-x64.msi`) and publish them automatically on GitHub Releases alongside portable builds and `SHA256SUMS.txt`.
 - [x] **Minor UX & Diagnostic Polish:** Reflect active summon/paste hotkeys dynamically in the tray tooltip and add an **Open TempDrop Folder** menu shortcut.
 
 ## UI/UX Refresh — Dropover Pure Square & Icon-Aligned Polish (Option A)
@@ -47,4 +48,4 @@ Multi-batch workspace expansion once single-shelf UX is battle-tested:
 ---
 
 ## Completed Milestones (Archive)
-- [x] **`v1.0.0` (2026-12-10):** Inaugural full public release — pure-Rust Windows 10/11 floating shelf (`WS_EX_NOACTIVATE`, `< 30 MB` RAM), Dropover `CompactSquare`/`ExpandedList` Dark Navy-Slate Glass UI refresh, `CF_HDROP` + `TempDrop` non-file staging (`24h` TTL / `500 MB` LRU), `Paste` / `Win + Shift + \`, `"Text"`/`"File"` format-isolated `IDataObject`, `VK_LBUTTON`-gated `WH_MOUSE_LL` cursor shake, `Start with Windows`, dynamic tray tooltip, and GitHub Actions CI/Release workflows — see [CHANGELOG.md](CHANGELOG.md#100---2026-12-10).
+- [x] **`v1.0.0` (2026-12-10):** Inaugural full public release — pure-Rust Windows 10/11 floating shelf (`WS_EX_NOACTIVATE`, `< 30 MB` RAM), Dropover `CompactSquare`/`ExpandedList` Dark Navy-Slate Glass UI refresh, `CF_HDROP` + `TempDrop` non-file staging (`24h` TTL / `500 MB` LRU), `Paste` / `Win + Shift + \`, `"Text"`/`"File"` format-isolated `IDataObject`, `VK_LBUTTON`-gated `WH_MOUSE_LL` cursor shake, `Start with Windows`, dynamic tray tooltip, NSIS (`.exe`) & WiX (`.msi`) Windows installers, and GitHub Actions CI/Release workflows — see [CHANGELOG.md](CHANGELOG.md#100---2026-12-10).
