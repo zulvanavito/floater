@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Product Id="*"
+           Name="Floater"
+           Language="1033"
+           Version="$(var.ProductVersion)"
+           Manufacturer="zulvanavito"
+           UpgradeCode="8F6D4A2E-9B3C-4E1F-A7D5-2C8E1B4F6A90">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perUser"
+             Platform="x64"
+             Description="Floater — Native Windows Floating Drag-and-Drop Shelf" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="FloaterIcon.ico" SourceFile="$(var.RepoRoot)\assets\floater.ico" />
+    <Property Id="ARPPRODUCTICON" Value="FloaterIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/zulvanavito/floater" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/zulvanavito/floater/issues" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Floater" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#FloaterExe]" />
+
+    <util:CloseApplication Id="CloseFloater"
+                           CloseMessage="yes"
+                           Target="floater.exe"
+                           RebootPrompt="no" />
+
+    <CustomAction Id="LaunchApplication"
+                  BinaryKey="WixCA"
+                  DllEntry="WixShellExec"
+                  Impersonate="yes" />
+
+    <SetProperty Id="CleanupAutostart"
+                 Value="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v Floater /f"
+                 Before="CleanupAutostart"
+                 Sequence="execute" />
+    <CustomAction Id="CleanupAutostart"
+                  BinaryKey="WixCA"
+                  DllEntry="WixQuietExec64"
+                  Execute="deferred"
+                  Return="ignore"
+                  Impersonate="yes" />
+
+    <InstallExecuteSequence>
+      <Custom Action="CleanupAutostart" Before="RemoveRegistryValues">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+
+    <UI>
+      <UIRef Id="WixUI_InstallDir" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2">1</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2">1</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
+    </UI>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="LocalProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Floater" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="MainExecutableComponent" Guid="7E51C6B2-3D4A-4A77-9C68-5F2B0D914E3A" Win64="yes">
+        <RegistryKey Root="HKCU" Key="Software\zulvanavito\Floater">
+          <RegistryValue Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+          <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+        </RegistryKey>
+        <File Id="FloaterExe" Source="$(var.ExePath)" />
+        <File Id="ReadmeMd" Source="$(var.RepoRoot)\README.md" />
+        <File Id="ChangelogMd" Source="$(var.RepoRoot)\CHANGELOG.md" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveLocalProgramsFolder" Directory="LocalProgramsFolder" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcutComponent" Guid="A934D1E7-6B2F-4F8C-81E9-3C7D5A2E0B6F" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\zulvanavito\Floater" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="StartMenuShortcut"
+                  Name="Floater"
+                  Description="Floater — Native Windows Floating Drag-and-Drop Shelf"
+                  Target="[INSTALLFOLDER]floater.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="FloaterIcon.ico" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="ProductFeature" Title="Floater" Level="1">
+      <ComponentRef Id="MainExecutableComponent" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
+    </Feature>
+  </Product>
+</Wix>

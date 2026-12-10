@@ -1,4 +1,6 @@
-![Floater Logo](assets/floater.png)
+<p align="center">
+  <img src="assets/floater.png" alt="Floater Logo" width="128" />
+</p>
 
 # Floater
 
@@ -96,14 +98,27 @@ Preferences live at `%LOCALAPPDATA%\Floater\settings.json` (`schema_version: 1`,
 - **`excluded_apps`:** List of process names (e.g. `["valorant.exe", "photoshop.exe"]`), normalized to lowercase `.exe` basenames, where cursor shake is suppressed when focused.
 - **`hotkey` / `paste_hotkey`:** Case-insensitive modifiers (`"Win"`, `"Alt"`, `"Ctrl"`, `"Shift"`) + `vk` (`"A"`–`"Z"`, `"0"`–`"9"`, `"F1"`–`"F12"`, `"Space"`, `"Tab"`, `"Insert"`, `"Delete"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"`, `"VK_OEM_1"`–`"VK_OEM_8"`). Non-function keys require at least one modifier.
 
-## 5. Build from Source & Windows Autostart
+## 5. Download, Install & Build from Source
 
-### Prerequisites
+### Download & Install (Windows 10/11)
+
+Download the latest release assets from [GitHub Releases](https://github.com/zulvanavito/floater/releases):
+
+- **NSIS Installer (Recommended for personal use):** `floater-vX.Y.Z-windows-x64-setup.exe`
+  - Installs per-user into `%LOCALAPPDATA%\Programs\Floater` without Admin/UAC prompts (avoiding UIPI elevation issues), creates a Start Menu shortcut, offers optional Desktop shortcut and **Start with Windows** components, cleanly closes any running instance during upgrade/uninstall, and preserves `%LOCALAPPDATA%\Floater\settings.json`.
+- **MSI Installer (Windows Installer):** `floater-vX.Y.Z-windows-x64.msi`
+  - Standard per-user 64-bit Windows Installer package (`msiexec /i ...`) for scripted/IT deployment, cleanly closing running instances and cleaning up startup entries on full uninstall.
+- **Portable:** `floater-vX.Y.Z-windows-x64.zip` or standalone `floater-vX.Y.Z-windows-x64.exe` (accompanied by `SHA256SUMS.txt` for integrity verification).
+
+### Build from Source
+
+#### Prerequisites
 - Windows 10/11 (`x64`)
 - [Rust toolchain](https://rustup.rs/) (`edition = "2021"`)
 - Visual Studio Build Tools (MSVC `link.exe`) + Windows 10/11 SDK (`rc.exe`)
+- *(Optional, for packaging Windows installers)* [NSIS 3](https://nsis.sourceforge.io/) (`makensis.exe`) and [WiX Toolset v3.14](https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm) (`candle.exe` / `light.exe`)
 
-### Build & Verify Commands
+#### Build & Verify Commands
 ```powershell
 git clone https://github.com/zulvanavito/floater.git
 cd floater
@@ -114,7 +129,13 @@ cargo build --release
 ```
 Output executable: `target\release\floater.exe` (`lto = true`, `codegen-units = 1`, `opt-level = "s"`, `strip = true`).
 
-To run automatically on startup, right-click Floater's tray icon and toggle **Start with Windows** (or copy `floater.exe` to a permanent folder first so the registered path stays fixed). Automated CI and tagged Windows x64 GitHub Releases (`SHA256SUMS.txt` + `.zip` / `.exe`) run via `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+To build both local Windows installers (`dist\floater-v<version>-windows-x64-setup.exe` and `dist\floater-v<version>-windows-x64.msi`):
+```powershell
+pwsh -File scripts/build-installer.ps1 -Target all
+```
+*(You can also pass `-Target nsis` or `-Target msi` to build a single installer format.)*
+
+To run automatically on startup, enable **Start with Windows** during NSIS setup or right-click Floater's tray icon and toggle **Start with Windows** (copy portable `floater.exe` to a permanent folder first so the registered path stays fixed). Automated CI and tagged Windows x64 GitHub Releases (`-setup.exe`, `.msi`, `.exe`, `.zip`, and `SHA256SUMS.txt`) run via `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
 
 ## 6. Code Architecture
 

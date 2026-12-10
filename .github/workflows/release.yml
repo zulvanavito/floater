@@ -39,6 +39,52 @@ jobs:
       - name: Build release executable
         run: cargo build --release
 
+      - name: Ensure NSIS and WiX v3.14 are available
+        shell: pwsh
+        run: |
+          $nsisFound = $null -ne (Get-Command makensis -ErrorAction SilentlyContinue)
+          if (-not $nsisFound) {
+            foreach ($p in @(
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe",
+              "$env:LOCALAPPDATA\Programs\NSIS\makensis.exe"
+            )) {
+              if ($p -and (Test-Path $p)) {
+                $nsisFound = $true
+                break
+              }
+            }
+          }
+          if (-not $nsisFound) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $wixFound = ($null -ne (Get-Command candle -ErrorAction SilentlyContinue)) -and
+                      ($null -ne (Get-Command light -ErrorAction SilentlyContinue))
+          if (-not $wixFound) {
+            $wixCandidates = @()
+            if ($env:WIX) { $wixCandidates += (Join-Path $env:WIX "bin") }
+            $wixCandidates += @(
+              "C:\Program Files (x86)\WiX Toolset v3.14\bin",
+              "C:\Program Files (x86)\WiX Toolset v3.11\bin",
+              "$env:LOCALAPPDATA\Programs\WiX Toolset v3.14"
+            )
+            foreach ($dir in $wixCandidates) {
+              if ($dir -and (Test-Path (Join-Path $dir "candle.exe")) -and (Test-Path (Join-Path $dir "light.exe"))) {
+                $wixFound = $true
+                break
+              }
+            }
+          }
+          if (-not $wixFound) {
+            $wixDir = Join-Path $env:LOCALAPPDATA "Programs\WiX Toolset v3.14"
+            $wixZip = Join-Path $env:RUNNER_TEMP "wix314-binaries.zip"
+            Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile $wixZip
+            New-Item -ItemType Directory -Force -Path $wixDir | Out-Null
+            Expand-Archive -Path $wixZip -DestinationPath $wixDir -Force
+          }
+
       - name: Package release artifacts and SHA-256 checksums
         shell: pwsh
         run: |
@@ -48,11 +94,24 @@ jobs:
 
           $exeName = "floater-$tag-windows-x64.exe"
           $zipName = "floater-$tag-windows-x64.zip"
+          $setupName = "floater-$tag-windows-x64-setup.exe"
+          $msiName = "floater-$tag-windows-x64.msi"
 
           Copy-Item "target\release\floater.exe" "dist\$exeName"
           Compress-Archive -Path "target\release\floater.exe", "README.md", "CHANGELOG.md" -DestinationPath "dist\$zipName" -Force
 
+          pwsh -File scripts/build-installer.ps1 -Tag $tag -OutputDir dist -Target all -SkipBuild
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($required in @($setupName, $msiName)) {
+            if (-not (Test-Path "dist\$required")) {
+              Write-Error "Missing expected installer artifact dist\$required"
+              exit 1
+            }
+          }
+
           $hashes = @(
+            $setupName,
+            $msiName,
             $exeName,
             $zipName
           ) | ForEach-Object {
