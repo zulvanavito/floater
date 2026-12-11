@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-11
+
 ### Added
-- **Partial Multi-Select Drag-Out (`Ctrl` / `Shift` + Click):** Added Explorer-style row selection (`ShelfModel::apply_row_click`, `remove_indices`, `active_drag_indices`, `HitTarget::RowSelect`, Cyan row selection visuals + `"N of M selected"` counters in [src/render/mod.rs](src/render/mod.rs)) so users in `ExpandedList` can click, `Ctrl+click`, or `Shift+click` specific rows and drag only that subset (removing only dragged rows when `Keep-Open` is off while keeping empty selection in drag-all mode for full v1 compatibility).
+- **Partial Multi-Select Drag-Out (`Ctrl` / `Shift` + Click):** Added Explorer-style row selection (`ShelfModel::apply_row_click`, `remove_indices`, `active_drag_indices`, `HitTarget::RowSelect`, blue selection highlight + `"N of M selected"` counters in [src/render/mod.rs](src/render/mod.rs)) so users in `ExpandedList` can click, `Ctrl+click`, or `Shift+click` specific rows and drag only that subset (removing only dragged rows when `Keep-Open` is off while keeping empty selection in drag-all mode for full v1 compatibility).
 - **Screen-Edge Docking Tab (`DockedTab`):** Dragging the shelf header within `16 px` of the left/right work-area edge (when `edge_docking` is enabled) or choosing **Dock to Edge / Undock Shelf** in the tray menu collapses the shelf into a `28×104` screen-edge tab without hiding staged contents or stealing focus, automatically expanding (`SWP_NOACTIVATE`) on click, `220 ms` hover, inbound file drag-over, or `Win + \`.
 - **NTFS File-ID Path Healing (`Keep-Open`):** Captures 128-bit NTFS object IDs (`FILE_ID_INFO` via zero-access `GetFileInformationByHandleEx`) on fixed-drive local drops and resolves same-volume `Shift`-moves via `OpenFileById` + `GetFinalPathNameByHandleW` in both background `MetadataWorker` pruning and synchronous `flush_local_prune_if_needed`, skipping recycled paths (`\$Recycle.Bin\`).
 - **Lightweight CPU WIC Image Thumbnails:** Decodes local and `TempDrop` images asynchronously via pure-CPU Windows Imaging Component (`IWICImagingFactory`, bounded `20 MB` / `8192 px` guard, `48×48` premultiplied RGBA sprites) into a `32`-entry (`~294 KB` max) `IconCache` thumbnail LRU cleared on shelf hide.
