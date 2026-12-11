@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::core::state::ShelfViewMode;
+use crate::core::state::{DockEdge, ShelfViewMode};
 
 /// Standard Windows baseline DPI used for logical pixel constants.
 pub const BASELINE_DPI: f32 = 96.0;
@@ -15,6 +15,17 @@ pub const EXPANDED_HEIGHT: f32 = 308.0;
 pub const EXPANDED_CORNER_RADIUS: f32 = 22.0;
 pub const EXPANDED_HEADER_HEIGHT: f32 = 44.0;
 pub const EXPANDED_FOOTER_HEIGHT: f32 = 44.0;
+pub const DOCK_TAB_WIDTH: f32 = 28.0;
+pub const DOCK_TAB_HEIGHT: f32 = 104.0;
+pub const DOCK_TAB_CORNER_RADIUS: f32 = 12.0;
+pub const DOCK_SNAP_THRESHOLD: f32 = 16.0;
+pub const SHADOW_PAD_LEFT_LOGICAL: f32 = 14.0;
+pub const SHADOW_PAD_TOP_LOGICAL: f32 = 10.0;
+pub const SHADOW_PAD_RIGHT_LOGICAL: f32 = 14.0;
+pub const SHADOW_PAD_BOTTOM_LOGICAL: f32 = 20.0;
+pub const DOCK_SHADOW_PAD_EXPOSED_LOGICAL: f32 = 14.0;
+pub const DOCK_SHADOW_PAD_TOP_LOGICAL: f32 = 10.0;
+pub const DOCK_SHADOW_PAD_BOTTOM_LOGICAL: f32 = 14.0;
 pub const ROW_HEIGHT: f32 = 44.0;
 pub const MAX_VISIBLE_ROWS: usize = 5;
 pub const SCROLL_THUMB_WIDTH: f32 = 4.0;
@@ -57,6 +68,15 @@ pub struct SizeI {
     pub height: i32,
 }
 
+/// Physical pixel padding surrounding the visual card for soft outer drop shadow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowInsets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
 /// Integer pixel screen coordinate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PointI {
@@ -85,6 +105,8 @@ pub enum HitTarget {
     HideBtn,
     RowRemove(usize),
     RowModeToggle(usize),
+    RowSelect(usize),
+    DockTab,
     ListBody,
     #[default]
     None,
@@ -122,10 +144,65 @@ impl LayoutEngine {
         let (w, h) = match mode {
             ShelfViewMode::CompactSquare => (COMPACT_SIZE, COMPACT_SIZE),
             ShelfViewMode::ExpandedList => (EXPANDED_WIDTH, EXPANDED_HEIGHT),
+            ShelfViewMode::DockedTab(_) => (DOCK_TAB_WIDTH, DOCK_TAB_HEIGHT),
         };
         SizeI {
             width: (w * scale).round() as i32,
             height: (h * scale).round() as i32,
+        }
+    }
+
+    /// DPI-scaled transparent shadow padding surrounding the visual card.
+    /// Docked tabs keep `0` padding on their screen-edge side so they sit flush.
+    pub fn shadow_insets(mode: ShelfViewMode, dpi: u32) -> ShadowInsets {
+        let scale = Self::dpi_scale(dpi);
+        match mode {
+            ShelfViewMode::CompactSquare | ShelfViewMode::ExpandedList => ShadowInsets {
+                left: (SHADOW_PAD_LEFT_LOGICAL * scale).round() as i32,
+                top: (SHADOW_PAD_TOP_LOGICAL * scale).round() as i32,
+                right: (SHADOW_PAD_RIGHT_LOGICAL * scale).round() as i32,
+                bottom: (SHADOW_PAD_BOTTOM_LOGICAL * scale).round() as i32,
+            },
+            ShelfViewMode::DockedTab(DockEdge::Left) => ShadowInsets {
+                left: 0,
+                top: (DOCK_SHADOW_PAD_TOP_LOGICAL * scale).round() as i32,
+                right: (DOCK_SHADOW_PAD_EXPOSED_LOGICAL * scale).round() as i32,
+                bottom: (DOCK_SHADOW_PAD_BOTTOM_LOGICAL * scale).round() as i32,
+            },
+            ShelfViewMode::DockedTab(DockEdge::Right) => ShadowInsets {
+                left: (DOCK_SHADOW_PAD_EXPOSED_LOGICAL * scale).round() as i32,
+                top: (DOCK_SHADOW_PAD_TOP_LOGICAL * scale).round() as i32,
+                right: 0,
+                bottom: (DOCK_SHADOW_PAD_BOTTOM_LOGICAL * scale).round() as i32,
+            },
+        }
+    }
+
+    /// Full layered window bitmap dimensions (`card_size + shadow_insets`).
+    pub fn window_size(mode: ShelfViewMode, dpi: u32) -> SizeI {
+        let card = Self::card_size(mode, dpi);
+        let pad = Self::shadow_insets(mode, dpi);
+        SizeI {
+            width: card.width + pad.left + pad.right,
+            height: card.height + pad.top + pad.bottom,
+        }
+    }
+
+    /// Translates visual card top-left origin into outer layered window origin.
+    pub fn window_origin(mode: ShelfViewMode, card_pos: PointI, dpi: u32) -> PointI {
+        let pad = Self::shadow_insets(mode, dpi);
+        PointI {
+            x: card_pos.x - pad.left,
+            y: card_pos.y - pad.top,
+        }
+    }
+
+    /// Translates outer layered window origin back into visual card top-left origin.
+    pub fn card_origin_from_window(mode: ShelfViewMode, win_pos: PointI, dpi: u32) -> PointI {
+        let pad = Self::shadow_insets(mode, dpi);
+        PointI {
+            x: win_pos.x + pad.left,
+            y: win_pos.y + pad.top,
         }
     }
 
@@ -134,6 +211,7 @@ impl LayoutEngine {
         match mode {
             ShelfViewMode::CompactSquare => COMPACT_CORNER_RADIUS * scale,
             ShelfViewMode::ExpandedList => EXPANDED_CORNER_RADIUS * scale,
+            ShelfViewMode::DockedTab(_) => DOCK_TAB_CORNER_RADIUS * scale,
         }
     }
 
@@ -141,6 +219,7 @@ impl LayoutEngine {
         let (w, h) = match mode {
             ShelfViewMode::CompactSquare => (COMPACT_SIZE, COMPACT_HEADER_HEIGHT),
             ShelfViewMode::ExpandedList => (EXPANDED_WIDTH, EXPANDED_HEADER_HEIGHT),
+            ShelfViewMode::DockedTab(_) => (0.0, 0.0),
         };
         RectF::new(0.0, 0.0, w, h).scale(Self::dpi_scale(dpi))
     }
@@ -149,6 +228,7 @@ impl LayoutEngine {
         let y = match mode {
             ShelfViewMode::CompactSquare => 12.0,
             ShelfViewMode::ExpandedList => 10.0,
+            ShelfViewMode::DockedTab(_) => return RectF::new(0.0, 0.0, 0.0, 0.0),
         };
         RectF::new(12.0, y, CHROME_BTN_SIZE, CHROME_BTN_SIZE).scale(Self::dpi_scale(dpi))
     }
@@ -157,6 +237,7 @@ impl LayoutEngine {
         let (x, y) = match mode {
             ShelfViewMode::CompactSquare => (184.0, 12.0),
             ShelfViewMode::ExpandedList => (264.0, 10.0),
+            ShelfViewMode::DockedTab(_) => return RectF::new(0.0, 0.0, 0.0, 0.0),
         };
         RectF::new(x, y, CHROME_BTN_SIZE, CHROME_BTN_SIZE).scale(Self::dpi_scale(dpi))
     }
@@ -171,10 +252,10 @@ impl LayoutEngine {
             ShelfViewMode::CompactSquare if item_count >= 1 => {
                 Some(RectF::new(152.0, 12.0, CHROME_BTN_SIZE, CHROME_BTN_SIZE).scale(scale))
             }
-            ShelfViewMode::CompactSquare => None,
             ShelfViewMode::ExpandedList => {
                 Some(RectF::new(232.0, 10.0, CHROME_BTN_SIZE, CHROME_BTN_SIZE).scale(scale))
             }
+            ShelfViewMode::CompactSquare | ShelfViewMode::DockedTab(_) => None,
         }
     }
 
@@ -192,6 +273,7 @@ impl LayoutEngine {
                 EXPANDED_WIDTH,
                 MAX_VISIBLE_ROWS as f32 * ROW_HEIGHT,
             ),
+            ShelfViewMode::DockedTab(_) => RectF::new(0.0, 0.0, 0.0, 0.0),
         };
         rect.scale(Self::dpi_scale(dpi))
     }
@@ -200,6 +282,7 @@ impl LayoutEngine {
     pub fn footer_buttons(query: LayoutQuery) -> (Option<FooterButton>, Option<FooterButton>) {
         let scale = Self::dpi_scale(query.dpi);
         match query.mode {
+            ShelfViewMode::DockedTab(_) => (None, None),
             ShelfViewMode::CompactSquare => {
                 if query.has_pending {
                     (
@@ -323,10 +406,18 @@ impl LayoutEngine {
         Some(RectF::new(thumb_x, thumb_y, SCROLL_THUMB_WIDTH, thumb_h).scale(scale))
     }
 
+    pub fn hit_test_window(win_x: f32, win_y: f32, query: LayoutQuery) -> HitTarget {
+        let pad = Self::shadow_insets(query.mode, query.dpi);
+        Self::hit_test(win_x - pad.left as f32, win_y - pad.top as f32, query)
+    }
+
     pub fn hit_test(x: f32, y: f32, query: LayoutQuery) -> HitTarget {
         let card = Self::card_size(query.mode, query.dpi);
         if x < 0.0 || y < 0.0 || x >= card.width as f32 || y >= card.height as f32 {
             return HitTarget::None;
+        }
+        if query.mode.is_docked() {
+            return HitTarget::DockTab;
         }
 
         if Self::hide_btn_rect(query.mode, query.dpi).contains(x, y) {
@@ -372,6 +463,9 @@ impl LayoutEngine {
                         && Self::row_mode_toggle_rect(vis_idx, query.dpi).contains(x, y)
                     {
                         return HitTarget::RowModeToggle(0);
+                    }
+                    if Self::row_rect(vis_idx, query.dpi).contains(x, y) {
+                        return HitTarget::RowSelect(abs_idx);
                     }
                 }
             }
@@ -422,6 +516,57 @@ impl LayoutEngine {
             y = cursor.y - card_px.height - offset;
         }
 
+        Self::clamp_to_work_area(card_px, PointI { x, y }, rc_work)
+    }
+
+    /// Detects whether a shelf card near the horizontal edges of `rc_work` should snap-dock.
+    pub fn detect_dock_edge(
+        card_px: SizeI,
+        pos: PointI,
+        rc_work: WorkArea,
+        dpi: u32,
+    ) -> Option<DockEdge> {
+        let threshold = (DOCK_SNAP_THRESHOLD * Self::dpi_scale(dpi)).round() as i32;
+        let dist_left = pos.x - rc_work.left;
+        let dist_right = rc_work.right - (pos.x + card_px.width);
+        if dist_left <= threshold && dist_left <= dist_right {
+            Some(DockEdge::Left)
+        } else if dist_right <= threshold {
+            Some(DockEdge::Right)
+        } else {
+            None
+        }
+    }
+
+    /// Computes docked tab origin flush against `edge` inside `rc_work`, aligned to the card midpoint.
+    pub fn docked_tab_position(
+        edge: DockEdge,
+        tab_px: SizeI,
+        card_pos: PointI,
+        card_px: SizeI,
+        rc_work: WorkArea,
+    ) -> PointI {
+        let x = match edge {
+            DockEdge::Left => rc_work.left,
+            DockEdge::Right => rc_work.right - tab_px.width,
+        };
+        let y = card_pos.y + (card_px.height - tab_px.height) / 2;
+        Self::clamp_to_work_area(tab_px, PointI { x, y }, rc_work)
+    }
+
+    /// Restores card origin cleanly inside `rc_work` when expanding out of `DockedTab`.
+    pub fn undocked_card_position(
+        edge: DockEdge,
+        card_px: SizeI,
+        tab_pos: PointI,
+        tab_px: SizeI,
+        rc_work: WorkArea,
+    ) -> PointI {
+        let x = match edge {
+            DockEdge::Left => rc_work.left,
+            DockEdge::Right => rc_work.right - card_px.width,
+        };
+        let y = tab_pos.y + (tab_px.height - card_px.height) / 2;
         Self::clamp_to_work_area(card_px, PointI { x, y }, rc_work)
     }
 }

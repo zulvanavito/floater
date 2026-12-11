@@ -34,11 +34,12 @@ Squircle-inspired visual overhaul matching [assets/floater.png](assets/floater.p
 ## Track 2 — `v1.2` Single-Shelf Daily Productivity
 High-value single-shelf workflow enhancements preserving `< 30 MB` Total Working Set and `WS_EX_NOACTIVATE`:
 
-- [ ] **Partial Multi-Select Drag-Out:** Support `Ctrl` / `Shift` + click item selection in the list body so drag-out can deliver only selected items instead of always sending the entire shelf.
-- [ ] **Edge Docking:** Allow collapsing the shelf into a thin screen-edge tab and expanding on hover/click without hiding staged contents or stealing focus.
-- [ ] **NTFS File-ID Path Healing (`Keep-Open`):** Track 128-bit `FileIdInfo` / `OpenFileById` so local files `Shift`-moved on the same NTFS volume update their staged path instead of being pruned.
-- [ ] **Lightweight Image Thumbnails:** Optional cached thumbnail previews for local and `TempDrop` image rows within strict `< 30 MB` RAM limits.
-- [ ] **CPU DirectWrite Text Fallback:** Optional `IDWriteBitmapRenderTarget` fallback (zero `D3D11`/`D2D1` GPU context) for full Unicode/CJK/Emoji filenames missing from `segoeui.ttf`.
+- [x] **Partial Multi-Select Drag-Out:** Support `Ctrl` / `Shift` + click item selection in the list body so drag-out can deliver only selected items instead of always sending the entire shelf.
+- [x] **Edge Docking:** Allow collapsing the shelf into a thin screen-edge tab and expanding on hover/click without hiding staged contents or stealing focus.
+- [x] **NTFS File-ID Path Healing (`Keep-Open`):** Track 128-bit `FileIdInfo` / `OpenFileById` so local files `Shift`-moved on the same NTFS volume update their staged path instead of being pruned.
+- [x] **Lightweight Image Thumbnails:** Optional cached thumbnail previews for local and `TempDrop` image rows within strict `< 30 MB` RAM limits.
+- [x] **CPU DirectWrite Text Fallback:** Optional `IDWriteBitmapRenderTarget` fallback (zero `D3D11`/`D2D1` GPU context) for full Unicode/CJK/Emoji filenames missing from `segoeui.ttf`.
+- [x] **Obsidian Minimalist Visual Refresh (Dropover Polish):** Solid opaque Obsidian/Charcoal surface (`#242427` -> `#1B1B1E`, `alpha = 255`), calm single-blue accent (`#3B82F6` / `#60A5FA`), pure-CPU soft outer drop shadow (`ShadowInsets` + `WM_NCHITTEST` `HTTRANSPARENT` margins + asymmetric `DockedTab` corners), floating borderless icons & rounded thumbnails, ghost header/footer/row chrome, and dashed drop-zone empty state.
 
 ## Track 3 — `v2.0` Multi-Shelf Architecture
 Multi-batch workspace expansion once single-shelf UX is battle-tested:

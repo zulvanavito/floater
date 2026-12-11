@@ -3,8 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use floater::core::layout::{
-    HitTarget, LayoutEngine, LayoutQuery, PointI, SizeI, WorkArea, COMPACT_CORNER_RADIUS,
-    COMPACT_SIZE, EXPANDED_CORNER_RADIUS, EXPANDED_HEIGHT, EXPANDED_WIDTH, MAX_VISIBLE_ROWS,
+    HitTarget, LayoutEngine, LayoutQuery, PointI, ShadowInsets, SizeI, WorkArea,
+    COMPACT_CORNER_RADIUS, COMPACT_SIZE, DOCK_SHADOW_PAD_BOTTOM_LOGICAL,
+    DOCK_SHADOW_PAD_EXPOSED_LOGICAL, DOCK_SHADOW_PAD_TOP_LOGICAL, DOCK_TAB_HEIGHT, DOCK_TAB_WIDTH,
+    EXPANDED_CORNER_RADIUS, EXPANDED_HEIGHT, EXPANDED_WIDTH, MAX_VISIBLE_ROWS,
+    SHADOW_PAD_BOTTOM_LOGICAL, SHADOW_PAD_LEFT_LOGICAL, SHADOW_PAD_RIGHT_LOGICAL,
+    SHADOW_PAD_TOP_LOGICAL,
 };
 use floater::core::model::{
     fnv1a_64, format_batch_summary, format_size_bytes, normalized_image_key, normalized_text_key,
@@ -16,7 +20,9 @@ use floater::core::settings::{
     default_paste_hotkey, normalize_excluded_apps, HotkeyConfig, HotkeyModifier, SaveOutcome,
     SettingsError, SettingsV1, WindowPosition, SETTINGS_SCHEMA_VERSION,
 };
-use floater::core::state::{format_tray_tooltip, DeferredCmd, OutgoingDragGuard, ShelfViewMode};
+use floater::core::state::{
+    format_tray_tooltip, DeferredCmd, DockEdge, OutgoingDragGuard, ShelfViewMode,
+};
 
 struct TempDirGuard {
     path: PathBuf,
@@ -71,6 +77,7 @@ fn make_item(path: &str, is_dir: bool, size_bytes: Option<u64>) -> ShelfItem {
         icon_key: (ext, is_dir),
         highlight_until: None,
         kind: ShelfItemKind::LocalPath,
+        file_id: None,
     }
 }
 
@@ -87,6 +94,7 @@ fn make_virtual_text_item(text: &str) -> ShelfItem {
             text: text.to_string(),
             mode: TextDragMode::Text,
         },
+        file_id: None,
     }
 }
 
@@ -103,6 +111,7 @@ fn make_virtual_url_item(url: &str) -> ShelfItem {
             url: url.to_string(),
             mode: TextDragMode::Text,
         },
+        file_id: None,
     }
 }
 
@@ -116,6 +125,7 @@ fn make_pending_image_item(job_id: u64) -> ShelfItem {
         icon_key: ("__pending".to_string(), false),
         highlight_until: None,
         kind: ShelfItemKind::PendingImage { job_id },
+        file_id: None,
     }
 }
 
@@ -409,6 +419,15 @@ fn layout_engine_expanded_hit_test_and_scroll_thumb() {
     );
     assert_eq!(
         LayoutEngine::hit_test(160.0, 130.0, expanded_query),
+        HitTarget::RowSelect(3)
+    );
+    let partial_rows_query = LayoutQuery {
+        scroll_offset: 0,
+        item_count: 2,
+        ..expanded_query
+    };
+    assert_eq!(
+        LayoutEngine::hit_test(160.0, 420.0, partial_rows_query),
         HitTarget::ListBody
     );
     assert_eq!(
@@ -744,6 +763,7 @@ fn pending_image_resolution_failure_prune_and_clear_temp_items() {
         icon_key: ("png".to_string(), false),
         highlight_until: None,
         kind: ShelfItemKind::TempFile,
+        file_id: None,
     };
     model.add_item(temp_item, now);
 
@@ -944,7 +964,7 @@ fn compact_square_hit_testing_and_auto_collapse_across_dpis() {
                     ..expanded_single_q
                 }
             ),
-            HitTarget::ListBody
+            HitTarget::RowSelect(0)
         );
         assert_eq!(
             LayoutEngine::hit_test(
@@ -955,7 +975,7 @@ fn compact_square_hit_testing_and_auto_collapse_across_dpis() {
                     ..expanded_single_q
                 }
             ),
-            HitTarget::ListBody
+            HitTarget::RowSelect(0)
         );
 
         let text_plain = LayoutEngine::row_text_rect_for_row(0, false, dpi);
@@ -1130,4 +1150,313 @@ fn model_summary_copy_only_pending_cancel_center_and_tooltip() {
 
     let tip_visible_items = format_tray_tooltip(r"Win + \", r"Win + Shift + \", 3, true, true);
     assert_eq!(tip_visible_items, tip_default);
+}
+
+#[test]
+fn partial_multi_select_drag_out_selection_and_remapping() {
+    let mut model = ShelfModel::new();
+    let now = Instant::now();
+    for i in 0..5 {
+        model.add_item(
+            make_item(&format!(r"C:\Work\f{i}.txt"), false, Some(100 + i as u64)),
+            now,
+        );
+    }
+
+    // Empty selection targets all items (backward-compatible full-shelf drag).
+    assert_eq!(model.selected_count(), 0);
+    assert_eq!(model.active_drag_indices(), vec![0, 1, 2, 3, 4]);
+
+    // Plain click selects one row; plain-clicking the sole selected row clears selection.
+    assert!(model.apply_row_click(1, false, false));
+    assert_eq!(model.selected_indices(), vec![1]);
+    assert!(model.apply_row_click(1, false, false));
+    assert_eq!(model.selected_count(), 0);
+
+    // Shift+click selects contiguous range around original anchor.
+    assert!(model.apply_row_click(1, false, false));
+    assert!(model.apply_row_click(3, false, true));
+    assert_eq!(model.selected_indices(), vec![1, 2, 3]);
+    assert!(model.apply_row_click(0, false, true));
+    assert_eq!(model.selected_indices(), vec![0, 1]);
+
+    // Ctrl+click toggles individual items without dropping prior selection.
+    assert!(model.apply_row_click(4, true, false));
+    assert_eq!(model.selected_indices(), vec![0, 1, 4]);
+    assert!(model.apply_row_click(1, true, false));
+    assert_eq!(model.selected_indices(), vec![0, 4]);
+
+    // Ctrl+Shift+click extends selection additively using the last anchor.
+    assert!(model.apply_row_click(2, true, true));
+    assert_eq!(model.selected_indices(), vec![0, 1, 2, 4]);
+
+    // select_single replaces selection cleanly; removals remap remaining selected indices.
+    assert!(model.select_single(2));
+    assert_eq!(model.selected_indices(), vec![2]);
+    assert!(model.remove_at(1).is_some());
+    assert_eq!(model.selected_indices(), vec![1]);
+
+    // Pruning index 0 shifts selected item 1 down to index 0.
+    let pruned = model.prune_missing(|p| p != Path::new(r"C:\Work\f0.txt"));
+    assert_eq!(pruned, 1);
+    assert_eq!(model.selected_indices(), vec![0]);
+
+    // Partial removal drops only the dragged indices and clears selection.
+    let removed = model.remove_indices(&[0, 2]);
+    assert_eq!(removed, 2);
+    assert_eq!(model.selected_count(), 0);
+    assert_eq!(model.len(), 1);
+    assert_eq!(model.items()[0].display_name, "f3.txt");
+
+    // Active pending and copy-only flags track the active selection subset.
+    model.clear();
+    model.add_item(make_item(r"C:\Work\local.txt", false, Some(64)), now);
+    model.add_item(make_virtual_text_item("snippet"), now);
+    model.add_item(make_pending_image_item(55), now);
+
+    assert!(model.active_has_pending_items());
+    assert!(model.select_single(0));
+    assert!(!model.active_has_pending_items());
+    assert!(!model.active_is_copy_only());
+    assert!(model.select_single(1));
+    assert!(model.active_is_copy_only());
+    assert!(model.select_single(2));
+    assert!(model.active_has_pending_items());
+}
+
+#[test]
+fn edge_docking_snap_geometry_hit_test_and_normalize() {
+    let work = WorkArea {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    let card = LayoutEngine::card_size(ShelfViewMode::CompactSquare, 96);
+    assert_eq!(
+        LayoutEngine::detect_dock_edge(card, PointI { x: 10, y: 200 }, work, 96),
+        Some(DockEdge::Left)
+    );
+    assert_eq!(
+        LayoutEngine::detect_dock_edge(
+            card,
+            PointI {
+                x: 1920 - card.width - 8,
+                y: 200
+            },
+            work,
+            96
+        ),
+        Some(DockEdge::Right)
+    );
+    assert_eq!(
+        LayoutEngine::detect_dock_edge(card, PointI { x: 400, y: 200 }, work, 96),
+        None
+    );
+
+    let tab_mode = ShelfViewMode::DockedTab(DockEdge::Right);
+    assert_eq!(tab_mode.normalize(0), tab_mode);
+    assert_eq!(tab_mode.dock_edge(), Some(DockEdge::Right));
+
+    let tab_sz = LayoutEngine::card_size(tab_mode, 96);
+    assert_eq!(tab_sz.width, DOCK_TAB_WIDTH as i32);
+    assert_eq!(tab_sz.height, DOCK_TAB_HEIGHT as i32);
+
+    let tab_pos = LayoutEngine::docked_tab_position(
+        DockEdge::Right,
+        tab_sz,
+        PointI { x: 1700, y: 300 },
+        card,
+        work,
+    );
+    assert_eq!(tab_pos.x, 1920 - tab_sz.width);
+
+    let restored =
+        LayoutEngine::undocked_card_position(DockEdge::Right, card, tab_pos, tab_sz, work);
+    assert_eq!(restored.x, 1920 - card.width);
+
+    let dock_q = LayoutQuery {
+        mode: tab_mode,
+        scroll_offset: 0,
+        item_count: 2,
+        single_toggleable: false,
+        has_pending: false,
+        dpi: 96,
+    };
+    assert_eq!(
+        LayoutEngine::hit_test(12.0, 40.0, dock_q),
+        HitTarget::DockTab
+    );
+    assert_eq!(LayoutEngine::hit_test(-1.0, 40.0, dock_q), HitTarget::None);
+}
+
+#[test]
+fn shelf_model_heal_item_path_preserves_selection_and_deduplicates() {
+    let mut model = ShelfModel::new();
+    let now = Instant::now();
+    model.add_item(make_item(r"C:\Work\alpha.txt", false, Some(10)), now);
+    model.add_item(make_item(r"C:\Work\beta.txt", false, Some(20)), now);
+    assert!(model.select_single(0));
+
+    // In-place NTFS path heal preserves item selection and updates display/key/ext.
+    assert!(model.heal_item_path(
+        r"c:\work\alpha.txt",
+        PathBuf::from(r"C:\Dest\alpha_moved.md"),
+        "alpha_moved.md".to_string(),
+        r"c:\dest\alpha_moved.md".to_string(),
+        "md".to_string(),
+    ));
+    assert_eq!(model.selected_indices(), vec![0]);
+    assert_eq!(model.items()[0].display_name, "alpha_moved.md");
+    assert_eq!(model.items()[0].icon_key.0, "md");
+
+    // Healing into an already-staged destination collapses the old entry cleanly.
+    assert!(model.heal_item_path(
+        r"c:\dest\alpha_moved.md",
+        PathBuf::from(r"C:\Work\beta.txt"),
+        "beta.txt".to_string(),
+        r"c:\work\beta.txt".to_string(),
+        "txt".to_string(),
+    ));
+    assert_eq!(model.len(), 1);
+    assert_eq!(model.items()[0].display_name, "beta.txt");
+    assert_eq!(model.selected_count(), 0);
+}
+
+#[test]
+fn settings_v1_2_track2_defaults_and_read_modify_merge() {
+    let dir = TempDirGuard::new("track2_settings");
+    let path = dir.join("settings.json");
+
+    // v1.0/v1.1 JSON omitting Track 2 fields loads with all three defaulted to true.
+    fs::write(
+        &path,
+        r#"{
+  "schema_version": 1,
+  "keep_open": false,
+  "hotkey": { "modifiers": ["Win"], "vk": "VK_OEM_5" },
+  "last_position": null
+}"#,
+    )
+    .expect("write minimal settings");
+    let loaded = SettingsV1::load_or_default(&path);
+    assert!(loaded.warning.is_none());
+    assert!(loaded.settings.edge_docking);
+    assert!(loaded.settings.thumbnails_enabled);
+    assert!(loaded.settings.directwrite_fallback);
+
+    // Explicit false toggles survive save_merged_ui_and_shake_state.
+    fs::write(
+        &path,
+        r#"{
+  "schema_version": 1,
+  "keep_open": false,
+  "shake_enabled": true,
+  "edge_docking": false,
+  "thumbnails_enabled": false,
+  "directwrite_fallback": false,
+  "hotkey": { "modifiers": ["Win"], "vk": "VK_OEM_5" },
+  "last_position": null
+}"#,
+    )
+    .expect("write disabled Track 2 flags");
+    let save_res = SettingsV1::save_merged_ui_and_shake_state(&path, true, false, None)
+        .expect("merge save succeeds");
+    assert_eq!(save_res, SaveOutcome::Saved);
+
+    let reloaded = SettingsV1::load_or_default(&path);
+    assert!(reloaded.settings.keep_open);
+    assert!(!reloaded.settings.shake_enabled);
+    assert!(!reloaded.settings.edge_docking);
+    assert!(!reloaded.settings.thumbnails_enabled);
+    assert!(!reloaded.settings.directwrite_fallback);
+}
+
+#[test]
+fn layout_engine_shadow_insets_window_coords_and_hit_test_window() {
+    for dpi in [96_u32, 144, 192] {
+        let scale = dpi as f32 / 96.0;
+        let expected_card_insets = ShadowInsets {
+            left: (SHADOW_PAD_LEFT_LOGICAL * scale).round() as i32,
+            top: (SHADOW_PAD_TOP_LOGICAL * scale).round() as i32,
+            right: (SHADOW_PAD_RIGHT_LOGICAL * scale).round() as i32,
+            bottom: (SHADOW_PAD_BOTTOM_LOGICAL * scale).round() as i32,
+        };
+
+        for mode in [ShelfViewMode::CompactSquare, ShelfViewMode::ExpandedList] {
+            let insets = LayoutEngine::shadow_insets(mode, dpi);
+            assert_eq!(insets, expected_card_insets);
+
+            let card = LayoutEngine::card_size(mode, dpi);
+            let win = LayoutEngine::window_size(mode, dpi);
+            assert_eq!(win.width, card.width + insets.left + insets.right);
+            assert_eq!(win.height, card.height + insets.top + insets.bottom);
+
+            let card_pos = PointI { x: 420, y: 260 };
+            let win_pos = LayoutEngine::window_origin(mode, card_pos, dpi);
+            assert_eq!(
+                win_pos,
+                PointI {
+                    x: card_pos.x - insets.left,
+                    y: card_pos.y - insets.top
+                }
+            );
+            assert_eq!(
+                LayoutEngine::card_origin_from_window(mode, win_pos, dpi),
+                card_pos
+            );
+        }
+
+        // Docked tabs keep zero padding on the anchored screen edge.
+        let left_insets =
+            LayoutEngine::shadow_insets(ShelfViewMode::DockedTab(DockEdge::Left), dpi);
+        assert_eq!(left_insets.left, 0);
+        assert_eq!(
+            left_insets.right,
+            (DOCK_SHADOW_PAD_EXPOSED_LOGICAL * scale).round() as i32
+        );
+        assert_eq!(
+            left_insets.top,
+            (DOCK_SHADOW_PAD_TOP_LOGICAL * scale).round() as i32
+        );
+        assert_eq!(
+            left_insets.bottom,
+            (DOCK_SHADOW_PAD_BOTTOM_LOGICAL * scale).round() as i32
+        );
+
+        let right_insets =
+            LayoutEngine::shadow_insets(ShelfViewMode::DockedTab(DockEdge::Right), dpi);
+        assert_eq!(right_insets.right, 0);
+        assert_eq!(
+            right_insets.left,
+            (DOCK_SHADOW_PAD_EXPOSED_LOGICAL * scale).round() as i32
+        );
+    }
+
+    // `hit_test_window` returns `None` inside the transparent shadow halo and maps
+    // inner coordinates cleanly to card targets.
+    let dpi = 96;
+    let query = LayoutQuery {
+        mode: ShelfViewMode::CompactSquare,
+        scroll_offset: 0,
+        item_count: 1,
+        single_toggleable: false,
+        has_pending: false,
+        dpi,
+    };
+    let insets = LayoutEngine::shadow_insets(ShelfViewMode::CompactSquare, dpi);
+    assert_eq!(
+        LayoutEngine::hit_test_window(4.0, 4.0, query),
+        HitTarget::None
+    );
+
+    let hide = LayoutEngine::hide_btn_rect(ShelfViewMode::CompactSquare, dpi);
+    assert_eq!(
+        LayoutEngine::hit_test_window(
+            insets.left as f32 + hide.x + hide.w * 0.5,
+            insets.top as f32 + hide.y + hide.h * 0.5,
+            query
+        ),
+        HitTarget::HideBtn
+    );
 }
