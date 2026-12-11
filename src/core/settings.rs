@@ -147,6 +147,12 @@ pub struct SettingsV1 {
     pub keep_open: bool,
     #[serde(default = "default_true")]
     pub shake_enabled: bool,
+    #[serde(default = "default_true")]
+    pub edge_docking: bool,
+    #[serde(default = "default_true")]
+    pub thumbnails_enabled: bool,
+    #[serde(default = "default_true")]
+    pub directwrite_fallback: bool,
     #[serde(default)]
     pub excluded_apps: Vec<String>,
     pub hotkey: HotkeyConfig,
@@ -161,6 +167,9 @@ impl Default for SettingsV1 {
             schema_version: SETTINGS_SCHEMA_VERSION,
             keep_open: false,
             shake_enabled: true,
+            edge_docking: true,
+            thumbnails_enabled: true,
+            directwrite_fallback: true,
             excluded_apps: Vec::new(),
             hotkey: HotkeyConfig::default(),
             paste_hotkey: default_paste_hotkey(),

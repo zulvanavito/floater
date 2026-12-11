@@ -4,22 +4,41 @@ use std::time::Duration;
 /// Duration of the rounded border pulse on item drop or duplicate detection.
 pub const BORDER_PULSE_DURATION: Duration = Duration::from_millis(450);
 
+/// Horizontal screen edge used when docking the shelf as a slim tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockEdge {
+    Left,
+    Right,
+}
+
 /// Display mode of the floating shelf window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShelfViewMode {
     #[default]
     CompactSquare,
     ExpandedList,
+    DockedTab(DockEdge),
 }
 
 impl ShelfViewMode {
-    /// Auto-collapses to `CompactSquare` whenever the shelf has no staged items.
+    /// Auto-collapses `ExpandedList` to `CompactSquare` whenever the shelf has no staged items,
+    /// while preserving `DockedTab` across empty/non-empty transitions.
     pub fn normalize(self, item_count: usize) -> Self {
-        if item_count == 0 {
-            Self::CompactSquare
-        } else {
-            self
+        match self {
+            Self::ExpandedList if item_count == 0 => Self::CompactSquare,
+            other => other,
         }
+    }
+
+    pub fn dock_edge(self) -> Option<DockEdge> {
+        match self {
+            Self::DockedTab(edge) => Some(edge),
+            _ => None,
+        }
+    }
+
+    pub fn is_docked(self) -> bool {
+        matches!(self, Self::DockedTab(_))
     }
 }
 
@@ -40,6 +59,7 @@ pub enum DeferredCmd {
     ClearAll,
     ClearTempCache,
     ResetPosition,
+    ToggleDock,
     ReloadSettings,
     Exit,
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,13 @@ pub enum ShelfItemKind {
     PendingImage { job_id: u64 },
 }
 
+/// 128-bit NTFS object identifier paired with its volume serial number (`Keep-Open` path healing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NtfsFileId {
+    pub volume_serial_number: u64,
+    pub file_id_128: [u8; 16],
+}
+
 /// Single file, folder, virtual snippet, or pending image staged on the shelf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShelfItem {
@@ -40,6 +48,7 @@ pub struct ShelfItem {
     pub icon_key: (String, bool),
     pub highlight_until: Option<Instant>,
     pub kind: ShelfItemKind,
+    pub file_id: Option<NtfsFileId>,
 }
 
 /// Outcome of attempting to stage a single item into [`ShelfModel`].
@@ -50,10 +59,12 @@ pub enum DropResult {
     LimitReached,
 }
 
-/// Pure-Rust in-memory collection of staged shelf items and scroll position.
+/// Pure-Rust in-memory collection of staged shelf items, selection state, and scroll position.
 #[derive(Debug, Default, Clone)]
 pub struct ShelfModel {
     items: Vec<ShelfItem>,
+    selected: BTreeSet<usize>,
+    selection_anchor: Option<usize>,
     scroll_offset: usize,
 }
 
@@ -109,34 +120,183 @@ impl ShelfModel {
         DropResult::Added(index)
     }
 
-    /// Removes the item at `index`, clamping scroll offset if needed.
+    /// Returns the number of currently selected items (`0` means drag-all mode).
+    pub fn selected_count(&self) -> usize {
+        self.selected.len()
+    }
+
+    /// Returns true if the item at `index` is currently selected.
+    pub fn is_selected(&self, index: usize) -> bool {
+        self.selected.contains(&index)
+    }
+
+    /// Returns sorted selected indices (`0` items selected yields an empty `Vec`).
+    pub fn selected_indices(&self) -> Vec<usize> {
+        self.selected.iter().copied().collect()
+    }
+
+    /// Returns the indices targeted by an outbound drag: the active selection if non-empty,
+    /// or all staged items when nothing is selected.
+    pub fn active_drag_indices(&self) -> Vec<usize> {
+        if self.selected.is_empty() {
+            (0..self.items.len()).collect()
+        } else {
+            self.selected_indices()
+        }
+    }
+
+    /// Clears all item selections without removing staged items.
+    pub fn clear_selection(&mut self) -> bool {
+        if self.selected.is_empty() && self.selection_anchor.is_none() {
+            return false;
+        }
+        self.selected.clear();
+        self.selection_anchor = None;
+        true
+    }
+
+    /// Replaces any existing selection with only `index`.
+    pub fn select_single(&mut self, index: usize) -> bool {
+        if index >= self.items.len() {
+            return false;
+        }
+        let changed = !(self.selected.len() == 1
+            && self.selected.contains(&index)
+            && self.selection_anchor == Some(index));
+        self.selected.clear();
+        self.selected.insert(index);
+        self.selection_anchor = Some(index);
+        changed
+    }
+
+    /// Applies Explorer-style click selection (`Ctrl` toggle, `Shift` range, plain toggle/select).
+    pub fn apply_row_click(&mut self, index: usize, ctrl: bool, shift: bool) -> bool {
+        if index >= self.items.len() {
+            return false;
+        }
+
+        if shift {
+            let anchor = self.selection_anchor.unwrap_or(0).min(self.items.len() - 1);
+            let (lo, hi) = if anchor <= index {
+                (anchor, index)
+            } else {
+                (index, anchor)
+            };
+            let prev_selected = self.selected.clone();
+            let prev_anchor = self.selection_anchor;
+            if !ctrl {
+                self.selected.clear();
+            }
+            for i in lo..=hi {
+                self.selected.insert(i);
+            }
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(anchor);
+            }
+            return self.selected != prev_selected || self.selection_anchor != prev_anchor;
+        }
+
+        if ctrl {
+            if !self.selected.remove(&index) {
+                self.selected.insert(index);
+            }
+            self.selection_anchor = if self.selected.is_empty() {
+                None
+            } else {
+                Some(index)
+            };
+            return true;
+        }
+
+        if self.selected.len() == 1 && self.selected.contains(&index) {
+            return self.clear_selection();
+        }
+
+        self.select_single(index)
+    }
+
+    fn retain_with_selection(&mut self, mut keep: impl FnMut(usize, &ShelfItem) -> bool) -> usize {
+        let old_len = self.items.len();
+        let mut new_indices = vec![None; old_len];
+        let mut next_idx = 0usize;
+        for (old_idx, item) in self.items.iter().enumerate() {
+            if keep(old_idx, item) {
+                new_indices[old_idx] = Some(next_idx);
+                next_idx += 1;
+            }
+        }
+        if next_idx == old_len {
+            return 0;
+        }
+
+        let mut idx = 0usize;
+        self.items.retain(|_| {
+            let kept = new_indices[idx].is_some();
+            idx += 1;
+            kept
+        });
+        self.selected = self
+            .selected
+            .iter()
+            .filter_map(|&old| new_indices[old])
+            .collect();
+        self.selection_anchor = self.selection_anchor.and_then(|old| new_indices[old]);
+        self.clamp_scroll();
+        old_len - self.items.len()
+    }
+
+    /// Removes the item at `index`, remapping selection indices and clamping scroll offset.
     pub fn remove_at(&mut self, index: usize) -> Option<ShelfItem> {
         if index >= self.items.len() {
             return None;
         }
         let removed = self.items.remove(index);
+        self.selected = self
+            .selected
+            .iter()
+            .filter_map(|&i| match i.cmp(&index) {
+                std::cmp::Ordering::Less => Some(i),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(i - 1),
+            })
+            .collect();
+        self.selection_anchor = self.selection_anchor.and_then(|a| match a.cmp(&index) {
+            std::cmp::Ordering::Less => Some(a),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(a - 1),
+        });
         self.clamp_scroll();
         Some(removed)
     }
 
-    /// Removes all staged items and resets scroll offset to zero.
+    /// Removes all items at `indices`, clears active selection, and clamps scroll offset.
+    pub fn remove_indices(&mut self, indices: &[usize]) -> usize {
+        if indices.is_empty() {
+            return 0;
+        }
+        let to_remove: BTreeSet<usize> = indices.iter().copied().collect();
+        let removed = self.retain_with_selection(|idx, _| !to_remove.contains(&idx));
+        self.clear_selection();
+        removed
+    }
+
+    /// Removes all staged items, clears selection, and resets scroll offset to zero.
     pub fn clear(&mut self) {
         self.items.clear();
+        self.selected.clear();
+        self.selection_anchor = None;
         self.scroll_offset = 0;
     }
 
     /// Retains all virtual/pending items and only path-backed items (`LocalPath` / `TempFile`)
     /// for which `exists_fn` returns true, returning the number pruned.
     pub fn prune_missing(&mut self, exists_fn: impl Fn(&Path) -> bool) -> usize {
-        let before = self.items.len();
-        self.items.retain(|item| match item.kind {
+        self.retain_with_selection(|_, item| match item.kind {
             ShelfItemKind::LocalPath | ShelfItemKind::TempFile => exists_fn(&item.raw_path),
             ShelfItemKind::VirtualText { .. }
             | ShelfItemKind::VirtualUrl { .. }
             | ShelfItemKind::PendingImage { .. } => true,
-        });
-        self.clamp_scroll();
-        before - self.items.len()
+        })
     }
 
     /// Returns true if any staged item is still waiting on background PNG encoding.
@@ -146,24 +306,45 @@ impl ShelfModel {
             .any(|item| matches!(item.kind, ShelfItemKind::PendingImage { .. }))
     }
 
-    /// Removes all `PendingImage` items (e.g. when cancelled) and returns the count removed.
-    pub fn remove_pending_images(&mut self) -> usize {
-        let before = self.items.len();
-        self.items
-            .retain(|item| !matches!(item.kind, ShelfItemKind::PendingImage { .. }));
-        self.clamp_scroll();
-        before - self.items.len()
+    /// Returns true if any item in the active drag batch (selected items, or all items when
+    /// none are selected) is still waiting on background PNG encoding.
+    pub fn active_has_pending_items(&self) -> bool {
+        if self.selected.is_empty() {
+            return self.has_pending_items();
+        }
+        self.selected
+            .iter()
+            .any(|&idx| matches!(self.items[idx].kind, ShelfItemKind::PendingImage { .. }))
     }
 
-    /// Returns true when outbound drag-out will lock `SHDoDragDrop` to `DROPEFFECT_COPY`.
+    /// Removes all `PendingImage` items (e.g. when cancelled) and returns the count removed.
+    pub fn remove_pending_images(&mut self) -> usize {
+        self.retain_with_selection(|_, item| {
+            !matches!(item.kind, ShelfItemKind::PendingImage { .. })
+        })
+    }
+
+    fn is_item_copy_only(item: &ShelfItem) -> bool {
+        !matches!(
+            item.kind,
+            ShelfItemKind::LocalPath | ShelfItemKind::PendingImage { .. }
+        )
+    }
+
+    /// Returns true when dragging all items will lock `SHDoDragDrop` to `DROPEFFECT_COPY`.
     pub fn is_copy_only_batch(&self) -> bool {
-        !self.items.is_empty()
-            && self.items.iter().any(|item| {
-                !matches!(
-                    item.kind,
-                    ShelfItemKind::LocalPath | ShelfItemKind::PendingImage { .. }
-                )
-            })
+        !self.items.is_empty() && self.items.iter().any(Self::is_item_copy_only)
+    }
+
+    /// Returns true when the active drag batch (selected items, or all items when none are
+    /// selected) will lock `SHDoDragDrop` to `DROPEFFECT_COPY`.
+    pub fn active_is_copy_only(&self) -> bool {
+        if self.selected.is_empty() {
+            return self.is_copy_only_batch();
+        }
+        self.selected
+            .iter()
+            .any(|&idx| Self::is_item_copy_only(&self.items[idx]))
     }
 
     /// Returns true when the shelf contains exactly one toggleable text or URL item.
@@ -196,15 +377,12 @@ impl ShelfModel {
 
     /// Removes all `TempFile` and `PendingImage` items while preserving `LocalPath` and virtual items.
     pub fn remove_temp_items(&mut self) -> usize {
-        let before = self.items.len();
-        self.items.retain(|item| {
+        self.retain_with_selection(|_, item| {
             !matches!(
                 item.kind,
                 ShelfItemKind::TempFile | ShelfItemKind::PendingImage { .. }
             )
-        });
-        self.clamp_scroll();
-        before - self.items.len()
+        })
     }
 
     /// Returns paths of all active `TempFile` items currently pinned by the shelf.
@@ -239,8 +417,7 @@ impl ShelfModel {
             .enumerate()
             .any(|(i, existing)| i != idx && existing.normalized_key == lookup);
         if duplicate_exists {
-            self.items.remove(idx);
-            self.clamp_scroll();
+            self.remove_at(idx);
             return true;
         }
 
@@ -270,9 +447,7 @@ impl ShelfModel {
         ) else {
             return false;
         };
-        self.items.remove(idx);
-        self.clamp_scroll();
-        true
+        self.remove_at(idx).is_some()
     }
 
     /// Clamps `scroll_offset` to the valid range for the current item count.
@@ -329,6 +504,44 @@ impl ShelfModel {
         item.size_bytes = size_bytes;
         item.icon_key.1 = is_dir;
         changed
+    }
+
+    /// Updates a staged local path in place when NTFS `FileIdInfo` resolves a same-volume move.
+    /// Collapses via `remove_at` if the healed destination path is already staged elsewhere.
+    pub fn heal_item_path(
+        &mut self,
+        old_normalized_key: &str,
+        new_raw_path: PathBuf,
+        new_display_name: String,
+        new_normalized_key: String,
+        new_ext: String,
+    ) -> bool {
+        let old_lookup = old_normalized_key.to_lowercase();
+        let new_lookup = new_normalized_key.to_lowercase();
+        let Some(idx) = self
+            .items
+            .iter()
+            .position(|item| item.normalized_key == old_lookup)
+        else {
+            return false;
+        };
+
+        let duplicate_elsewhere = self
+            .items
+            .iter()
+            .enumerate()
+            .any(|(i, existing)| i != idx && existing.normalized_key == new_lookup);
+        if duplicate_elsewhere {
+            self.remove_at(idx);
+            return true;
+        }
+
+        let item = &mut self.items[idx];
+        item.raw_path = new_raw_path;
+        item.display_name = new_display_name;
+        item.normalized_key = new_lookup;
+        item.icon_key.0 = new_ext;
+        true
     }
 }
 

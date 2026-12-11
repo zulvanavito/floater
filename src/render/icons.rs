@@ -3,8 +3,8 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use tiny_skia::{
-    Color, FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Rect,
-    Stroke, Transform,
+    Color, FillRule, FilterQuality, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PixmapRef,
+    Rect, Stroke, Transform,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Gdi::{
@@ -25,14 +25,19 @@ use floater::core::layout::RectF;
 
 /// Bounded LRU icon cache size (`128 * 48 * 48 * 4` = `~1.18 MB` max).
 pub const MAX_ICON_CACHE_ENTRIES: usize = 128;
+/// Bounded LRU decoded image thumbnail cache size (`32 * 48 * 48 * 4` = `~294 KB` max).
+pub const MAX_THUMBNAIL_CACHE_ENTRIES: usize = 32;
 pub const ICON_SPRITE_SIZE: u32 = 48;
 
 pub type IconCacheKey = (String, bool);
 
-/// Caches `48x48` premultiplied RGBA system file/folder icon sprites without retaining `HICON`s.
+/// Caches `48x48` premultiplied RGBA system file/folder icon sprites and image thumbnails
+/// without retaining `HICON`s.
 pub struct IconCache {
     sprites: HashMap<IconCacheKey, Vec<u8>>,
     lru_order: VecDeque<IconCacheKey>,
+    thumbnails: HashMap<String, Vec<u8>>,
+    thumb_lru: VecDeque<String>,
 }
 
 impl IconCache {
@@ -40,12 +45,90 @@ impl IconCache {
         Self {
             sprites: HashMap::new(),
             lru_order: VecDeque::new(),
+            thumbnails: HashMap::new(),
+            thumb_lru: VecDeque::new(),
         }
     }
 
-    /// Draws the cached or freshly extracted system icon sprite scaled into `dst`.
-    pub fn draw_icon(&mut self, pixmap: &mut Pixmap, ext: &str, is_dir: bool, dst: RectF) {
-        self.draw_icon_rotated(pixmap, ext, is_dir, dst, 0.0);
+    /// Inserts or refreshes a decoded `48x48` premultiplied RGBA thumbnail for `normalized_key`,
+    /// clipping corners smoothly to a `8 px` rounded silhouette with a subtle sheen rim.
+    pub fn insert_thumbnail(&mut self, normalized_key: String, rgba_48x48: Vec<u8>) {
+        let expected_len = (ICON_SPRITE_SIZE * ICON_SPRITE_SIZE * 4) as usize;
+        if rgba_48x48.len() != expected_len {
+            return;
+        }
+        let rounded_rgba = round_thumbnail_sprite_48(&rgba_48x48).unwrap_or(rgba_48x48);
+        let lookup = normalized_key.to_lowercase();
+        if self.thumbnails.contains_key(&lookup) {
+            self.touch_thumb_lru(&lookup);
+            self.thumbnails.insert(lookup, rounded_rgba);
+            return;
+        }
+        if self.thumbnails.len() >= MAX_THUMBNAIL_CACHE_ENTRIES {
+            if let Some(evicted) = self.thumb_lru.pop_front() {
+                self.thumbnails.remove(&evicted);
+            }
+        }
+        self.thumb_lru.push_back(lookup.clone());
+        self.thumbnails.insert(lookup, rounded_rgba);
+    }
+
+    /// Returns true if a decoded thumbnail is currently cached for `normalized_key`.
+    pub fn has_thumbnail(&self, normalized_key: &str) -> bool {
+        self.thumbnails.contains_key(&normalized_key.to_lowercase())
+    }
+
+    /// Releases cached image thumbnails (e.g. when hiding the shelf to keep idle RAM low).
+    pub fn clear_thumbnails(&mut self) {
+        self.thumbnails.clear();
+        self.thumbnails.shrink_to_fit();
+        self.thumb_lru.clear();
+    }
+
+    /// Draws the item thumbnail (when enabled & cached) or falls back to the shell/synthetic icon.
+    pub fn draw_item_icon(
+        &mut self,
+        pixmap: &mut Pixmap,
+        normalized_key: &str,
+        ext: &str,
+        is_dir: bool,
+        thumbnails_enabled: bool,
+        dst: RectF,
+    ) {
+        self.draw_item_icon_rotated(
+            pixmap,
+            normalized_key,
+            ext,
+            is_dir,
+            thumbnails_enabled,
+            dst,
+            0.0,
+        );
+    }
+
+    /// Draws the item thumbnail (when enabled & cached) or shell/synthetic icon rotated into `dst`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_item_icon_rotated(
+        &mut self,
+        pixmap: &mut Pixmap,
+        normalized_key: &str,
+        ext: &str,
+        is_dir: bool,
+        thumbnails_enabled: bool,
+        dst: RectF,
+        angle_deg: f32,
+    ) {
+        if thumbnails_enabled && !is_dir {
+            let lookup = normalized_key.to_lowercase();
+            if self.thumbnails.contains_key(&lookup) {
+                self.touch_thumb_lru(&lookup);
+                if let Some(bytes) = self.thumbnails.get(&lookup).map(Vec::as_slice) {
+                    Self::draw_sprite_rotated(pixmap, bytes, dst, angle_deg);
+                    return;
+                }
+            }
+        }
+        self.draw_icon_rotated(pixmap, ext, is_dir, dst, angle_deg);
     }
 
     /// Draws the cached or freshly extracted system icon sprite scaled into `dst` and rotated
@@ -61,6 +144,10 @@ impl IconCache {
         let Some(sprite) = self.get_or_load(ext, is_dir) else {
             return;
         };
+        Self::draw_sprite_rotated(pixmap, sprite, dst, angle_deg);
+    }
+
+    fn draw_sprite_rotated(pixmap: &mut Pixmap, sprite: &[u8], dst: RectF, angle_deg: f32) {
         let Some(sprite_ref) = PixmapRef::from_bytes(sprite, ICON_SPRITE_SIZE, ICON_SPRITE_SIZE)
         else {
             return;
@@ -113,6 +200,13 @@ impl IconCache {
             self.lru_order.remove(pos);
         }
         self.lru_order.push_back(key.clone());
+    }
+
+    fn touch_thumb_lru(&mut self, key: &str) {
+        if let Some(pos) = self.thumb_lru.iter().position(|existing| existing == key) {
+            self.thumb_lru.remove(pos);
+        }
+        self.thumb_lru.push_back(key.to_string());
     }
 }
 
@@ -343,34 +437,61 @@ fn top_down_bgra_bmi(width: i32, height: i32) -> BITMAPINFO {
     }
 }
 
+fn round_thumbnail_sprite_48(src_rgba: &[u8]) -> Option<Vec<u8>> {
+    let src_ref = PixmapRef::from_bytes(src_rgba, ICON_SPRITE_SIZE, ICON_SPRITE_SIZE)?;
+    let size = ICON_SPRITE_SIZE as f32;
+    let clip_path = badge_rounded_path(0.0, 0.0, size, size, 8.0)?;
+    let mut mask = Mask::new(ICON_SPRITE_SIZE, ICON_SPRITE_SIZE)?;
+    mask.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
+
+    let mut dst = Pixmap::new(ICON_SPRITE_SIZE, ICON_SPRITE_SIZE)?;
+    dst.fill(Color::TRANSPARENT);
+    dst.draw_pixmap(
+        0,
+        0,
+        src_ref,
+        &PixmapPaint::default(),
+        Transform::identity(),
+        Some(&mask),
+    );
+    stroke_badge_rounded_rect(
+        &mut dst,
+        0.0,
+        0.0,
+        size,
+        size,
+        8.0,
+        1.0,
+        [0xFF, 0xFF, 0xFF, 38],
+    );
+    Some(dst.take())
+}
+
 fn render_synthetic_badge(kind: &str) -> Option<Vec<u8>> {
     let mut pixmap = Pixmap::new(ICON_SPRITE_SIZE, ICON_SPRITE_SIZE)?;
     pixmap.fill(Color::TRANSPARENT);
 
-    let (fill_rgba, stroke_rgba) = match kind {
-        "__text" => ([0x1E, 0x3A, 0x5F, 255], [0x38, 0xBD, 0xF8, 255]),
-        "__url" => ([0x13, 0x3B, 0x4A, 255], [0x22, 0xD3, 0xEE, 255]),
-        _ => ([0x1E, 0x29, 0x3B, 255], [0x38, 0xBD, 0xF8, 255]),
-    };
+    let fill_rgba = [0x2B, 0x2B, 0x30, 255];
+    let stroke_rgba = [0xFF, 0xFF, 0xFF, 36];
 
-    fill_badge_rounded_rect(&mut pixmap, 4.0, 4.0, 40.0, 40.0, 8.0, fill_rgba);
-    stroke_badge_rounded_rect(&mut pixmap, 4.0, 4.0, 40.0, 40.0, 8.0, 2.0, stroke_rgba);
+    fill_badge_rounded_rect(&mut pixmap, 4.0, 4.0, 40.0, 40.0, 9.0, fill_rgba);
+    stroke_badge_rounded_rect(&mut pixmap, 4.0, 4.0, 40.0, 40.0, 9.0, 1.2, stroke_rgba);
 
     match kind {
         "__text" => {
-            let fg = [0xE0, 0xF2, 0xFE, 255];
-            fill_badge_rounded_rect(&mut pixmap, 12.0, 14.0, 24.0, 4.0, 2.0, fg);
-            fill_badge_rounded_rect(&mut pixmap, 12.0, 22.0, 24.0, 4.0, 2.0, fg);
-            fill_badge_rounded_rect(&mut pixmap, 12.0, 30.0, 16.0, 4.0, 2.0, fg);
+            let fg = [0xE4, 0xE4, 0xE7, 255];
+            fill_badge_rounded_rect(&mut pixmap, 12.0, 14.0, 24.0, 3.6, 1.8, fg);
+            fill_badge_rounded_rect(&mut pixmap, 12.0, 22.2, 24.0, 3.6, 1.8, fg);
+            fill_badge_rounded_rect(&mut pixmap, 12.0, 30.4, 15.0, 3.6, 1.8, fg);
         }
         "__url" => {
-            let fg = [0xCF, 0xFA, 0xFE, 255];
-            stroke_badge_rounded_rect(&mut pixmap, 10.0, 19.0, 12.0, 10.0, 5.0, 2.4, fg);
-            stroke_badge_rounded_rect(&mut pixmap, 26.0, 19.0, 12.0, 10.0, 5.0, 2.4, fg);
+            let fg = [0x60, 0xA5, 0xFA, 255];
+            stroke_badge_rounded_rect(&mut pixmap, 10.0, 19.0, 12.0, 10.0, 5.0, 2.3, fg);
+            stroke_badge_rounded_rect(&mut pixmap, 26.0, 19.0, 12.0, 10.0, 5.0, 2.3, fg);
             fill_badge_rounded_rect(&mut pixmap, 19.0, 22.8, 10.0, 2.4, 1.2, fg);
         }
         _ => {
-            let fg = [0x7D, 0xD3, 0xFC, 255];
+            let fg = [0xA1, 0xA1, 0xAA, 255];
             fill_badge_rounded_rect(&mut pixmap, 11.0, 21.0, 6.0, 6.0, 3.0, fg);
             fill_badge_rounded_rect(&mut pixmap, 21.0, 21.0, 6.0, 6.0, 3.0, fg);
             fill_badge_rounded_rect(&mut pixmap, 31.0, 21.0, 6.0, 6.0, 3.0, fg);

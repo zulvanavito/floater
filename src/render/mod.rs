@@ -2,14 +2,15 @@ pub mod icons;
 pub mod surface;
 pub mod text;
 
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 use std::time::Instant;
 
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
-    Pixmap, Point, Rect, SpreadMode, Stroke, Transform,
+    BlendMode, Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path,
+    PathBuilder, Pixmap, PixmapPaint, Point, Rect, SpreadMode, Stroke, StrokeDash, Transform,
 };
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -25,38 +26,56 @@ use floater::core::layout::{HitTarget, LayoutEngine, LayoutQuery, PointI, RectF,
 use floater::core::model::{
     format_batch_summary, format_size_bytes, ShelfItem, ShelfItemKind, TextDragMode,
 };
-use floater::core::state::{PulseKind, ShelfViewMode, BORDER_PULSE_DURATION};
+use floater::core::state::{DockEdge, PulseKind, ShelfViewMode, BORDER_PULSE_DURATION};
 
-// Dark-Only Navy-Slate Glass + Cyan-Royal Blue theme matching assets/floater.png.
-const COLOR_CARD_BG_TOP: [u8; 4] = [0x11, 0x18, 0x27, 234];
-const COLOR_CARD_BG_BOTTOM: [u8; 4] = [0x1A, 0x22, 0x34, 232];
+// Neutral Obsidian/Charcoal Dark theme with a single calm blue accent (Dropover-inspired).
+const COLOR_CARD_BG_TOP: [u8; 4] = [0x24, 0x24, 0x27, 255];
+const COLOR_CARD_BG_BOTTOM: [u8; 4] = [0x1B, 0x1B, 0x1E, 255];
 const COLOR_RIM_OUTER: [u8; 4] = [0x00, 0x00, 0x00, 115];
-const COLOR_RIM_INNER: [u8; 4] = [0x93, 0xC5, 0xFD, 46];
-const COLOR_HAIRLINE_DIVIDER: [u8; 4] = [0x93, 0xC5, 0xFD, 28];
+const COLOR_RIM_INNER: [u8; 4] = [0xFF, 0xFF, 0xFF, 22];
+const COLOR_HAIRLINE_DIVIDER: [u8; 4] = [0xFF, 0xFF, 0xFF, 15];
 
-const COLOR_ACCENT_CYAN: [u8; 4] = [0x38, 0xBD, 0xF8, 255];
-const COLOR_ACCENT_ROYAL: [u8; 4] = [0x25, 0x63, 0xEB, 255];
+const COLOR_ACCENT: [u8; 4] = [0x3B, 0x82, 0xF6, 255];
+const COLOR_ACCENT_SOFT: [u8; 4] = [0x60, 0xA5, 0xFA, 255];
+const COLOR_ACCENT_HALO: [u8; 4] = [0x3B, 0x82, 0xF6, 40];
+const COLOR_ACCENT_TINT_FILL: [u8; 4] = [0x3B, 0x82, 0xF6, 46];
+const COLOR_ACCENT_TINT_HOVER: [u8; 4] = [0x3B, 0x82, 0xF6, 72];
+const COLOR_ACCENT_TINT_RIM: [u8; 4] = [0x60, 0xA5, 0xFA, 110];
+
 const COLOR_AMBER_PULSE: [u8; 4] = [0xF5, 0x9E, 0x0B, 255];
-const COLOR_DUPLICATE_ROW: [u8; 4] = [0xF5, 0x9E, 0x0B, 46];
+const COLOR_DUPLICATE_ROW: [u8; 4] = [0xF5, 0x9E, 0x0B, 34];
+const COLOR_ROW_HOVER_FILL: [u8; 4] = [0xFF, 0xFF, 0xFF, 14];
+const COLOR_SELECTED_ROW_FILL: [u8; 4] = [0x3B, 0x82, 0xF6, 34];
 
-const COLOR_BTN_IDLE_FILL: [u8; 4] = [0xFF, 0xFF, 0xFF, 22];
-const COLOR_BTN_IDLE_RIM: [u8; 4] = [0x94, 0xA3, 0xB8, 42];
-const COLOR_BTN_HOVER_FILL: [u8; 4] = [0xFF, 0xFF, 0xFF, 44];
-const COLOR_BTN_HOVER_RIM: [u8; 4] = [0x93, 0xC5, 0xFD, 96];
-const COLOR_BTN_CLOSE_HOVER_FILL: [u8; 4] = [0xEF, 0x44, 0x44, 56];
-const COLOR_BTN_CLOSE_HOVER_RIM: [u8; 4] = [0xF8, 0x71, 0x71, 130];
+const COLOR_CHROME_HOVER_FILL: [u8; 4] = [0xFF, 0xFF, 0xFF, 26];
+const COLOR_CLOSE_HOVER_FILL: [u8; 4] = [0xEF, 0x44, 0x44, 52];
+const COLOR_CLOSE_HOVER_GLYPH: [u8; 4] = [0xFC, 0xA5, 0xA5, 255];
 
-const COLOR_TILE_FILL: [u8; 4] = [0x1E, 0x29, 0x3B, 210];
-const COLOR_TILE_RIM: [u8; 4] = [0x93, 0xC5, 0xFD, 56];
-const COLOR_TRACK_BG: [u8; 4] = [0x0F, 0x17, 0x2A, 195];
-const COLOR_COPY_CUE_FILL: [u8; 4] = [0x38, 0xBD, 0xF8, 26];
-const COLOR_COPY_CUE_RIM: [u8; 4] = [0x38, 0xBD, 0xF8, 72];
+const COLOR_PILL_IDLE_FILL: [u8; 4] = [0xFF, 0xFF, 0xFF, 14];
+const COLOR_PILL_HOVER_FILL: [u8; 4] = [0xFF, 0xFF, 0xFF, 28];
+const COLOR_CHIP_TEXT_IDLE_FILL: [u8; 4] = [0xFF, 0xFF, 0xFF, 16];
+const COLOR_CHIP_TEXT_HOVER_FILL: [u8; 4] = [0xFF, 0xFF, 0xFF, 30];
 
-const COLOR_TEXT_PRIMARY: [u8; 4] = [0xF1, 0xF5, 0xF9, 255];
-const COLOR_TEXT_SECONDARY: [u8; 4] = [0x94, 0xA3, 0xB8, 255];
-const COLOR_TEXT_MUTED_CYAN: [u8; 4] = [0x7D, 0xD3, 0xFC, 255];
+const COLOR_DROP_ZONE_IDLE_FILL: [u8; 4] = [0xFF, 0xFF, 0xFF, 6];
+const COLOR_DROP_ZONE_HOVER_FILL: [u8; 4] = [0x3B, 0x82, 0xF6, 22];
+const COLOR_DROP_ZONE_IDLE_DASH: [u8; 4] = [0xFF, 0xFF, 0xFF, 38];
+const COLOR_DROP_ZONE_HOVER_DASH: [u8; 4] = [0x60, 0xA5, 0xFA, 210];
+
+const COLOR_TRACK_BG: [u8; 4] = [0xFF, 0xFF, 0xFF, 22];
+const COLOR_COPY_CUE_FILL: [u8; 4] = [0xFF, 0xFF, 0xFF, 12];
+const COLOR_DOCK_GRIP_IDLE: [u8; 4] = [0xFF, 0xFF, 0xFF, 58];
+const COLOR_DRAG_PREVIEW_BG: [u8; 4] = [0x22, 0x22, 0x26, 255];
+const COLOR_DRAG_PREVIEW_RIM: [u8; 4] = [0xFF, 0xFF, 0xFF, 38];
+
+const COLOR_TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 255];
+const COLOR_TEXT_PILL_IDLE: [u8; 4] = [0xE4, 0xE4, 0xE7, 240];
+const COLOR_TEXT_FILE_CHIP: [u8; 4] = [0xDB, 0xEA, 0xFE, 255];
+const COLOR_TEXT_SECONDARY: [u8; 4] = [0xA1, 0xA1, 0xAA, 255];
+const COLOR_TEXT_TERTIARY: [u8; 4] = [0x71, 0x71, 0x7A, 255];
+const COLOR_TEXT_ROW_RM_IDLE: [u8; 4] = [0xA1, 0xA1, 0xAA, 95];
+const COLOR_TEXT_ACCENT: [u8; 4] = [0x60, 0xA5, 0xFA, 255];
 const COLOR_TEXT_WARNING_AMBER: [u8; 4] = [0xFB, 0xBF, 0x24, 240];
-const COLOR_SCROLL_THUMB: [u8; 4] = [0x93, 0xC5, 0xFD, 110];
+const COLOR_SCROLL_THUMB: [u8; 4] = [0xFF, 0xFF, 0xFF, 56];
 
 const DRAG_PREVIEW_W: f32 = 240.0;
 const DRAG_PREVIEW_H: f32 = 44.0;
@@ -64,6 +83,7 @@ const DRAG_PREVIEW_H: f32 = 44.0;
 /// Read-only snapshot of shelf UI state required to paint one frame.
 pub struct PaintState<'a> {
     pub items: &'a [ShelfItem],
+    pub selected_indices: &'a [usize],
     pub view_mode: ShelfViewMode,
     pub scroll_offset: usize,
     pub keep_open: bool,
@@ -73,6 +93,7 @@ pub struct PaintState<'a> {
     pub clipboard_empty: bool,
     pub pending_phase: f32,
     pub copy_only: bool,
+    pub thumbnails_enabled: bool,
     pub pos: PointI,
     pub dpi: u32,
     pub now: Instant,
@@ -82,6 +103,7 @@ pub struct PaintState<'a> {
 pub struct Renderer {
     dirty: bool,
     pixmap: Option<Pixmap>,
+    card_pixmap: Option<Pixmap>,
     surface: Option<CpuSurface>,
     font: FontRenderer,
     icons: IconCache,
@@ -92,6 +114,7 @@ impl Renderer {
         Self {
             dirty: true,
             pixmap: None,
+            card_pixmap: None,
             surface: None,
             font: FontRenderer::new(),
             icons: IconCache::new(),
@@ -102,6 +125,20 @@ impl Renderer {
         self.font.load_warning()
     }
 
+    pub fn set_directwrite_fallback(&mut self, enabled: bool) {
+        self.font.set_directwrite_fallback(enabled);
+        self.dirty = true;
+    }
+
+    pub fn insert_thumbnail(&mut self, normalized_key: String, rgba_48x48: Vec<u8>) {
+        self.icons.insert_thumbnail(normalized_key, rgba_48x48);
+        self.dirty = true;
+    }
+
+    pub fn has_thumbnail(&self, normalized_key: &str) -> bool {
+        self.icons.has_thumbnail(normalized_key)
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
@@ -110,44 +147,93 @@ impl Renderer {
         self.dirty
     }
 
-    /// Frees backing pixel, glyph cache, and GDI DIB allocations while keeping tray/HWND alive.
+    /// Frees backing pixel, glyph, thumbnail, and GDI DIB allocations while keeping tray/HWND alive.
     pub fn release_buffers(&mut self) {
         self.pixmap = None;
+        self.card_pixmap = None;
         self.surface = None;
         self.font.clear_cache();
+        self.icons.clear_thumbnails();
         self.dirty = true;
     }
 
-    /// Repaints the card into `tiny-skia::Pixmap` and pushes `UpdateLayeredWindow` when dirty.
+    /// Repaints the soft drop shadow and visual card into `tiny-skia::Pixmap` and pushes
+    /// `UpdateLayeredWindow` when dirty.
     pub fn paint_if_dirty(&mut self, hwnd: HWND, state: &PaintState<'_>) -> Result<bool, String> {
         if !self.dirty {
             return Ok(false);
         }
 
-        let size = LayoutEngine::card_size(state.view_mode, state.dpi);
-        let pix_w = size.width.max(1) as u32;
-        let pix_h = size.height.max(1) as u32;
+        let card_size = LayoutEngine::card_size(state.view_mode, state.dpi);
+        let pad = LayoutEngine::shadow_insets(state.view_mode, state.dpi);
+        let win_size = LayoutEngine::window_size(state.view_mode, state.dpi);
+        let win_pos = LayoutEngine::window_origin(state.view_mode, state.pos, state.dpi);
 
-        let needs_new_pixmap = match self.pixmap.as_ref() {
-            Some(p) => p.width() != pix_w || p.height() != pix_h,
+        let win_w = win_size.width.max(1) as u32;
+        let win_h = win_size.height.max(1) as u32;
+        let card_w = card_size.width.max(1) as u32;
+        let card_h = card_size.height.max(1) as u32;
+
+        let needs_new_win_pixmap = match self.pixmap.as_ref() {
+            Some(p) => p.width() != win_w || p.height() != win_h,
             None => true,
         };
-        if needs_new_pixmap {
+        if needs_new_win_pixmap {
             self.pixmap = Some(
-                Pixmap::new(pix_w, pix_h)
-                    .ok_or_else(|| "failed to allocate tiny-skia Pixmap".to_string())?,
+                Pixmap::new(win_w, win_h)
+                    .ok_or_else(|| "failed to allocate tiny-skia window Pixmap".to_string())?,
+            );
+        }
+
+        let needs_new_card_pixmap = match self.card_pixmap.as_ref() {
+            Some(p) => p.width() != card_w || p.height() != card_h,
+            None => true,
+        };
+        if needs_new_card_pixmap {
+            self.card_pixmap = Some(
+                Pixmap::new(card_w, card_h)
+                    .ok_or_else(|| "failed to allocate tiny-skia card Pixmap".to_string())?,
             );
         }
 
         let scale = LayoutEngine::dpi_scale(state.dpi);
-        let mut pixmap = self.pixmap.take().expect("allocated above");
-        pixmap.fill(Color::TRANSPARENT);
+        let mut win_pixmap = self.pixmap.take().expect("allocated above");
+        let mut card_pixmap = self.card_pixmap.take().expect("allocated above");
+        win_pixmap.fill(Color::TRANSPARENT);
+        card_pixmap.fill(Color::TRANSPARENT);
 
-        self.draw_card(&mut pixmap, state, size, scale);
+        let card_in_win = RectF::new(
+            pad.left as f32,
+            pad.top as f32,
+            card_size.width as f32,
+            card_size.height as f32,
+        );
+        draw_outer_shadow(
+            &mut win_pixmap,
+            card_in_win,
+            state.view_mode,
+            state.dpi,
+            scale,
+        );
+        self.draw_card(&mut card_pixmap, state, card_size, scale);
+        win_pixmap.draw_pixmap(
+            pad.left,
+            pad.top,
+            card_pixmap.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
 
-        let present_res =
-            CpuSurface::present(&mut self.surface, hwnd, state.pos, size, pixmap.data());
-        self.pixmap = Some(pixmap);
+        let present_res = CpuSurface::present(
+            &mut self.surface,
+            hwnd,
+            win_pos,
+            win_size,
+            win_pixmap.data(),
+        );
+        self.pixmap = Some(win_pixmap);
+        self.card_pixmap = Some(card_pixmap);
         present_res?;
         self.dirty = false;
         Ok(true)
@@ -157,6 +243,7 @@ impl Renderer {
     pub fn render_drag_preview(
         &mut self,
         items: &[ShelfItem],
+        thumbnails_enabled: bool,
         dpi: u32,
     ) -> Result<SHDRAGIMAGE, String> {
         let scale = LayoutEngine::dpi_scale(dpi);
@@ -168,27 +255,26 @@ impl Renderer {
         pixmap.fill(Color::TRANSPARENT);
 
         let card_rect = RectF::new(0.0, 0.0, cx as f32, cy as f32);
-        let radius = 14.0 * scale;
-        fill_rounded_rect_gradient(
+        let radius = 12.0 * scale;
+        fill_rounded_rect(&mut pixmap, card_rect, radius, COLOR_DRAG_PREVIEW_BG);
+        stroke_rounded_rect(
             &mut pixmap,
             card_rect,
             radius,
-            COLOR_CARD_BG_TOP,
-            COLOR_CARD_BG_BOTTOM,
-        );
-        stroke_rounded_rect_gradient(
-            &mut pixmap,
-            card_rect,
-            radius,
-            (1.5 * scale).max(1.0),
-            COLOR_ACCENT_CYAN,
-            COLOR_ACCENT_ROYAL,
+            (1.0 * scale).max(1.0),
+            COLOR_DRAG_PREVIEW_RIM,
         );
 
         if let Some(first) = items.first() {
             let icon_rect = RectF::new(10.0, 10.0, 24.0, 24.0).scale(scale);
-            self.icons
-                .draw_icon(&mut pixmap, &first.icon_key.0, first.icon_key.1, icon_rect);
+            self.icons.draw_item_icon(
+                &mut pixmap,
+                &first.normalized_key,
+                &first.icon_key.0,
+                first.is_dir,
+                thumbnails_enabled,
+                icon_rect,
+            );
 
             let badge_w = if items.len() > 1 { 64.0 } else { 0.0 };
             let text_max_w = (DRAG_PREVIEW_W - 44.0 - badge_w - 10.0) * scale;
@@ -207,13 +293,7 @@ impl Renderer {
 
             if items.len() > 1 {
                 let badge_rect = RectF::new(DRAG_PREVIEW_W - 70.0, 11.0, 60.0, 22.0).scale(scale);
-                fill_rounded_rect_gradient(
-                    &mut pixmap,
-                    badge_rect,
-                    badge_rect.h * 0.5,
-                    COLOR_ACCENT_CYAN,
-                    COLOR_ACCENT_ROYAL,
-                );
+                fill_rounded_rect(&mut pixmap, badge_rect, badge_rect.h * 0.5, COLOR_ACCENT);
                 let count_label = format!("{} items", items.len());
                 self.font.draw_text_centered(
                     &mut pixmap,
@@ -258,6 +338,10 @@ impl Renderer {
         };
 
         draw_card_shell(pixmap, state, size, scale);
+        if let ShelfViewMode::DockedTab(edge) = state.view_mode {
+            self.draw_docked_tab(pixmap, state, edge, size, scale);
+            return;
+        }
         draw_chrome_buttons(pixmap, state, scale);
 
         match state.view_mode {
@@ -267,6 +351,7 @@ impl Renderer {
             ShelfViewMode::ExpandedList => {
                 self.draw_expanded_body(pixmap, state, single_toggleable, scale);
             }
+            ShelfViewMode::DockedTab(_) => {}
         }
 
         self.draw_footer_buttons(pixmap, state, query, scale);
@@ -289,31 +374,18 @@ impl Renderer {
                 COLOR_TEXT_PRIMARY,
             );
 
-            let track = RectF::new(42.0, 112.0, 136.0, 8.0).scale(scale);
+            let track = RectF::new(42.0, 112.0, 136.0, 4.5).scale(scale);
             let track_r = track.h * 0.5;
             fill_rounded_rect(pixmap, track, track_r, COLOR_TRACK_BG);
-            stroke_rounded_rect(
-                pixmap,
-                track,
-                track_r,
-                (1.0 * scale).max(1.0),
-                COLOR_BTN_IDLE_RIM,
-            );
 
             let thumb_w = (46.0 * scale).min(track.w);
             let travel = (track.w - thumb_w).max(0.0);
             let eased = 0.5 - 0.5 * (state.pending_phase * std::f32::consts::TAU).cos();
             let thumb = RectF::new(track.x + travel * eased, track.y, thumb_w, track.h);
-            fill_rounded_rect_gradient(
-                pixmap,
-                thumb,
-                thumb.h * 0.5,
-                COLOR_ACCENT_CYAN,
-                COLOR_ACCENT_ROYAL,
-            );
+            fill_rounded_rect(pixmap, thumb, thumb.h * 0.5, COLOR_ACCENT);
 
             if state.items.len() > 1 {
-                let sub_rect = RectF::new(16.0, 130.0, 188.0, 20.0).scale(scale);
+                let sub_rect = RectF::new(16.0, 128.0, 188.0, 20.0).scale(scale);
                 let sub = format!("{} items staged", state.items.len());
                 self.font.draw_text_centered(
                     pixmap,
@@ -327,9 +399,9 @@ impl Renderer {
         }
 
         if state.items.is_empty() {
-            draw_cloud_silhouette(pixmap, scale, state.drop_hover);
+            draw_empty_drop_zone(pixmap, scale, state.drop_hover);
 
-            let prompt_rect = RectF::new(16.0, 122.0, 188.0, 24.0).scale(scale);
+            let prompt_rect = RectF::new(28.0, 118.0, 164.0, 24.0).scale(scale);
             if state.clipboard_empty {
                 self.font.draw_text_centered(
                     pixmap,
@@ -339,14 +411,14 @@ impl Renderer {
                     COLOR_TEXT_WARNING_AMBER,
                 );
             } else {
-                let prompt_color = if state.drop_hover {
-                    COLOR_TEXT_PRIMARY
+                let (prompt_label, prompt_color) = if state.drop_hover {
+                    ("Release to drop", COLOR_TEXT_PRIMARY)
                 } else {
-                    COLOR_TEXT_SECONDARY
+                    ("Drop files here", COLOR_TEXT_SECONDARY)
                 };
                 self.font.draw_text_centered(
                     pixmap,
-                    "Drop or Paste",
+                    prompt_label,
                     prompt_rect,
                     12.5 * scale,
                     prompt_color,
@@ -355,76 +427,103 @@ impl Renderer {
             return;
         }
 
-        // Stacked items presentation (1, 2, or 3+ icons).
-        if state.items.len() == 1 {
-            let tile = RectF::new(76.0, 52.0, 68.0, 68.0).scale(scale);
-            draw_icon_tile(pixmap, tile, 16.0 * scale, 0.0);
-            let icon_rect = RectF::new(82.0, 58.0, 56.0, 56.0).scale(scale);
-            let first = &state.items[0];
-            self.icons
-                .draw_icon(pixmap, &first.icon_key.0, first.icon_key.1, icon_rect);
-        } else if state.items.len() == 2 {
-            let back_tile = RectF::new(72.0, 55.0, 48.0, 48.0).scale(scale);
-            draw_icon_tile(pixmap, back_tile, 12.0 * scale, -7.0);
-            let back_icon = RectF::new(77.0, 60.0, 38.0, 38.0).scale(scale);
-            self.icons.draw_icon_rotated(
-                pixmap,
-                &state.items[1].icon_key.0,
-                state.items[1].icon_key.1,
-                back_icon,
-                -7.0,
-            );
-
-            let front_tile = RectF::new(96.0, 61.0, 48.0, 48.0).scale(scale);
-            draw_icon_tile(pixmap, front_tile, 12.0 * scale, 4.0);
-            let front_icon = RectF::new(101.0, 66.0, 38.0, 38.0).scale(scale);
-            self.icons.draw_icon_rotated(
-                pixmap,
-                &state.items[0].icon_key.0,
-                state.items[0].icon_key.1,
-                front_icon,
-                4.0,
-            );
-
-            self.draw_stack_count_badge(pixmap, state.items.len(), scale);
+        let active_items: Cow<'_, [ShelfItem]> = if state.selected_indices.is_empty() {
+            Cow::Borrowed(state.items)
         } else {
-            let left_tile = RectF::new(66.0, 56.0, 46.0, 46.0).scale(scale);
-            draw_icon_tile(pixmap, left_tile, 12.0 * scale, -10.0);
-            let left_icon = RectF::new(71.0, 61.0, 36.0, 36.0).scale(scale);
-            self.icons.draw_icon_rotated(
+            Cow::Owned(
+                state
+                    .selected_indices
+                    .iter()
+                    .filter_map(|&idx| state.items.get(idx).cloned())
+                    .collect(),
+            )
+        };
+
+        // Floating Dropover-style icon presentation (no boxed tile frames).
+        if active_items.len() == 1 {
+            let icon_rect = RectF::new(79.0, 52.0, 62.0, 62.0).scale(scale);
+            draw_floating_icon_shadow(pixmap, icon_rect, 12.0 * scale, 0.0, scale);
+            let first = &active_items[0];
+            self.icons.draw_item_icon(
                 pixmap,
-                &state.items[2].icon_key.0,
-                state.items[2].icon_key.1,
-                left_icon,
-                -10.0,
+                &first.normalized_key,
+                &first.icon_key.0,
+                first.is_dir,
+                state.thumbnails_enabled,
+                icon_rect,
+            );
+        } else if active_items.len() == 2 {
+            let back_icon = RectF::new(73.0, 56.0, 46.0, 46.0).scale(scale);
+            draw_floating_icon_shadow(pixmap, back_icon, 10.0 * scale, -8.0, scale);
+            let back = &active_items[1];
+            self.icons.draw_item_icon_rotated(
+                pixmap,
+                &back.normalized_key,
+                &back.icon_key.0,
+                back.is_dir,
+                state.thumbnails_enabled,
+                back_icon,
+                -8.0,
             );
 
-            let right_tile = RectF::new(106.0, 57.0, 46.0, 46.0).scale(scale);
-            draw_icon_tile(pixmap, right_tile, 12.0 * scale, 9.0);
-            let right_icon = RectF::new(111.0, 62.0, 36.0, 36.0).scale(scale);
-            self.icons.draw_icon_rotated(
+            let front_icon = RectF::new(101.0, 61.0, 46.0, 46.0).scale(scale);
+            draw_floating_icon_shadow(pixmap, front_icon, 10.0 * scale, 5.0, scale);
+            let front = &active_items[0];
+            self.icons.draw_item_icon_rotated(
                 pixmap,
-                &state.items[1].icon_key.0,
-                state.items[1].icon_key.1,
+                &front.normalized_key,
+                &front.icon_key.0,
+                front.is_dir,
+                state.thumbnails_enabled,
+                front_icon,
+                5.0,
+            );
+
+            self.draw_stack_count_badge(pixmap, active_items.len(), scale);
+        } else {
+            let left_icon = RectF::new(67.0, 57.0, 44.0, 44.0).scale(scale);
+            draw_floating_icon_shadow(pixmap, left_icon, 9.0 * scale, -11.0, scale);
+            let left = &active_items[2];
+            self.icons.draw_item_icon_rotated(
+                pixmap,
+                &left.normalized_key,
+                &left.icon_key.0,
+                left.is_dir,
+                state.thumbnails_enabled,
+                left_icon,
+                -11.0,
+            );
+
+            let right_icon = RectF::new(109.0, 58.0, 44.0, 44.0).scale(scale);
+            draw_floating_icon_shadow(pixmap, right_icon, 9.0 * scale, 9.0, scale);
+            let right = &active_items[1];
+            self.icons.draw_item_icon_rotated(
+                pixmap,
+                &right.normalized_key,
+                &right.icon_key.0,
+                right.is_dir,
+                state.thumbnails_enabled,
                 right_icon,
                 9.0,
             );
 
-            let center_tile = RectF::new(86.0, 62.0, 48.0, 48.0).scale(scale);
-            draw_icon_tile(pixmap, center_tile, 12.0 * scale, 0.0);
-            let center_icon = RectF::new(91.0, 67.0, 38.0, 38.0).scale(scale);
-            self.icons.draw_icon(
+            let center_icon = RectF::new(86.0, 62.0, 48.0, 48.0).scale(scale);
+            draw_floating_icon_shadow(pixmap, center_icon, 10.0 * scale, 0.0, scale);
+            let center = &active_items[0];
+            self.icons.draw_item_icon(
                 pixmap,
-                &state.items[0].icon_key.0,
-                state.items[0].icon_key.1,
+                &center.normalized_key,
+                &center.icon_key.0,
+                center.is_dir,
+                state.thumbnails_enabled,
                 center_icon,
             );
 
-            self.draw_stack_count_badge(pixmap, state.items.len(), scale);
+            self.draw_stack_count_badge(pixmap, active_items.len(), scale);
         }
 
-        let summary_raw = format_batch_summary(state.items);
-        let summary_rect = RectF::new(14.0, 125.0, 192.0, 22.0).scale(scale);
+        let summary_raw = format_batch_summary(&active_items);
+        let summary_rect = RectF::new(14.0, 126.0, 192.0, 22.0).scale(scale);
         let summary_px = 13.0 * scale;
         let summary = self
             .font
@@ -450,17 +549,33 @@ impl Renderer {
                 pill_h,
             );
             fill_rounded_rect(pixmap, pill, pill.h * 0.5, COLOR_COPY_CUE_FILL);
-            stroke_rounded_rect(
-                pixmap,
-                pill,
-                pill.h * 0.5,
-                (1.0 * scale).max(1.0),
-                COLOR_COPY_CUE_RIM,
-            );
             self.font
-                .draw_text_centered(pixmap, cue_text, pill, cue_px, COLOR_TEXT_MUTED_CYAN);
-        } else if state.items.len() == 1 {
-            let item = &state.items[0];
+                .draw_text_centered(pixmap, cue_text, pill, cue_px, COLOR_TEXT_ACCENT);
+        } else if !state.selected_indices.is_empty() {
+            let sel_text = if active_items.len() == 1 {
+                let item = &active_items[0];
+                format!(
+                    "{} of {} selected · {}",
+                    active_items.len(),
+                    state.items.len(),
+                    format_size_bytes(item.is_dir, item.size_bytes)
+                )
+            } else {
+                format!("{} of {} selected", active_items.len(), state.items.len())
+            };
+            let sub_rect = RectF::new(14.0, 148.0, 192.0, 18.0).scale(scale);
+            let truncated = self
+                .font
+                .truncate_with_ellipsis(&sel_text, 11.0 * scale, sub_rect.w);
+            self.font.draw_text_centered(
+                pixmap,
+                &truncated,
+                sub_rect,
+                11.0 * scale,
+                COLOR_TEXT_ACCENT,
+            );
+        } else if active_items.len() == 1 {
+            let item = &active_items[0];
             let size_text = format_size_bytes(item.is_dir, item.size_bytes);
             let sub_rect = RectF::new(14.0, 148.0, 192.0, 18.0).scale(scale);
             self.font.draw_text_centered(
@@ -483,19 +598,13 @@ impl Renderer {
         let text_w = self.font.measure_width(&label, font_px);
         let pill_w = (text_w + 12.0 * scale).max(20.0 * scale);
         let pill_h = 18.0 * scale;
-        let badge = RectF::new(134.0 * scale, 50.0 * scale, pill_w, pill_h);
-        fill_rounded_rect_gradient(
-            pixmap,
-            badge,
-            pill_h * 0.5,
-            COLOR_ACCENT_CYAN,
-            COLOR_ACCENT_ROYAL,
-        );
+        let badge = RectF::new(132.0 * scale, 49.0 * scale, pill_w, pill_h);
+        fill_rounded_rect(pixmap, badge, pill_h * 0.5, COLOR_ACCENT);
         stroke_rounded_rect(
             pixmap,
             badge,
             pill_h * 0.5,
-            (1.0 * scale).max(1.0),
+            (1.5 * scale).max(1.0),
             COLOR_CARD_BG_TOP,
         );
         self.font
@@ -512,30 +621,46 @@ impl Renderer {
         let ui_px = FONT_SIZE_UI * scale;
         let fn_px = FONT_SIZE_FILENAME * scale;
 
-        let count_text = if state.items.len() == 1 {
+        let count_text = if !state.selected_indices.is_empty() {
+            format!(
+                "{} of {} selected",
+                state.selected_indices.len(),
+                state.items.len()
+            )
+        } else if state.items.len() == 1 {
             "1 item".to_string()
         } else {
             format!("{} items", state.items.len())
         };
         let title_rect = RectF::new(46.0, 10.0, 180.0, 24.0).scale(scale);
         let title_baseline = title_rect.y + title_rect.h * 0.5 + 12.5 * scale * 0.34;
+        let copy_cue = if state.copy_only { " · Copy only" } else { "" };
+        let cue_w = if state.copy_only {
+            self.font.measure_width(copy_cue, 11.0 * scale)
+        } else {
+            0.0
+        };
+        let max_title_w = (title_rect.w - cue_w).max(40.0 * scale);
+        let rendered_count =
+            self.font
+                .truncate_with_ellipsis(&count_text, 12.5 * scale, max_title_w);
         self.font.draw_text(
             pixmap,
-            &count_text,
+            &rendered_count,
             title_rect.x,
             title_baseline,
             12.5 * scale,
             COLOR_TEXT_PRIMARY,
         );
         if state.copy_only {
-            let count_w = self.font.measure_width(&count_text, 12.5 * scale);
+            let count_w = self.font.measure_width(&rendered_count, 12.5 * scale);
             self.font.draw_text(
                 pixmap,
-                " · Copy only",
+                copy_cue,
                 title_rect.x + count_w,
                 title_baseline,
                 11.0 * scale,
-                COLOR_TEXT_MUTED_CYAN,
+                COLOR_TEXT_ACCENT,
             );
         }
 
@@ -558,14 +683,41 @@ impl Renderer {
         let visible = LayoutEngine::visible_row_range(state.scroll_offset, state.items.len());
         for (vis_idx, abs_idx) in visible.enumerate() {
             let item = &state.items[abs_idx];
-            if item.highlight_until.is_some_and(|until| state.now < until) {
-                let row_rect = LayoutEngine::row_rect(vis_idx, state.dpi);
-                fill_rounded_rect(pixmap, row_rect, 10.0 * scale, COLOR_DUPLICATE_ROW);
+            let row_rect = LayoutEngine::row_rect(vis_idx, state.dpi);
+            let is_selected = state.selected_indices.binary_search(&abs_idx).is_ok();
+            let is_duplicate = item.highlight_until.is_some_and(|until| state.now < until);
+            let rm_hovered = state.hovered_target == HitTarget::RowRemove(abs_idx);
+            let is_row_hovered = state.hovered_target == HitTarget::RowSelect(abs_idx)
+                || rm_hovered
+                || (abs_idx == 0 && state.hovered_target == HitTarget::RowModeToggle(0));
+
+            if is_duplicate {
+                fill_rounded_rect(pixmap, row_rect, 8.0 * scale, COLOR_DUPLICATE_ROW);
+            } else if is_selected {
+                fill_rounded_rect(pixmap, row_rect, 8.0 * scale, COLOR_SELECTED_ROW_FILL);
+            } else if is_row_hovered {
+                fill_rounded_rect(pixmap, row_rect, 8.0 * scale, COLOR_ROW_HOVER_FILL);
+            }
+
+            if is_selected {
+                stroke_rounded_rect(
+                    pixmap,
+                    row_rect,
+                    8.0 * scale,
+                    (1.0 * scale).max(1.0),
+                    COLOR_ACCENT_TINT_RIM,
+                );
             }
 
             let icon_rect = LayoutEngine::row_icon_rect(vis_idx, state.dpi);
-            self.icons
-                .draw_icon(pixmap, &item.icon_key.0, item.icon_key.1, icon_rect);
+            self.icons.draw_item_icon(
+                pixmap,
+                &item.normalized_key,
+                &item.icon_key.0,
+                item.is_dir,
+                state.thumbnails_enabled,
+                icon_rect,
+            );
 
             let text_rect =
                 LayoutEngine::row_text_rect_for_row(vis_idx, single_toggleable, state.dpi);
@@ -616,28 +768,16 @@ impl Renderer {
             );
 
             let rm_rect = LayoutEngine::row_remove_btn_rect(vis_idx, state.dpi);
-            let rm_hovered = state.hovered_target == HitTarget::RowRemove(abs_idx);
-            let (rm_fill, rm_rim, cross_color) = if rm_hovered {
-                (
-                    COLOR_BTN_CLOSE_HOVER_FILL,
-                    COLOR_BTN_CLOSE_HOVER_RIM,
-                    COLOR_TEXT_PRIMARY,
-                )
+            if rm_hovered {
+                fill_rounded_rect(pixmap, rm_rect, rm_rect.h * 0.5, COLOR_CLOSE_HOVER_FILL);
+            }
+            let cross_color = if rm_hovered {
+                COLOR_CLOSE_HOVER_GLYPH
+            } else if is_row_hovered {
+                COLOR_TEXT_SECONDARY
             } else {
-                (
-                    COLOR_BTN_IDLE_FILL,
-                    COLOR_BTN_IDLE_RIM,
-                    COLOR_TEXT_SECONDARY,
-                )
+                COLOR_TEXT_ROW_RM_IDLE
             };
-            fill_rounded_rect(pixmap, rm_rect, rm_rect.h * 0.5, rm_fill);
-            stroke_rounded_rect(
-                pixmap,
-                rm_rect,
-                rm_rect.h * 0.5,
-                (1.0 * scale).max(1.0),
-                rm_rim,
-            );
             draw_cross_glyph(pixmap, rm_rect, (1.3 * scale).max(1.0), cross_color);
         }
 
@@ -683,6 +823,90 @@ impl Renderer {
             }
         }
     }
+
+    fn draw_docked_tab(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &PaintState<'_>,
+        edge: DockEdge,
+        size: SizeI,
+        scale: f32,
+    ) {
+        let hovered = state.hovered_target == HitTarget::DockTab || state.drop_hover;
+        let w = size.width as f32;
+        let h = size.height as f32;
+
+        // Minimal vertical grab handle along the screen edge.
+        let bar_w = 2.5 * scale;
+        let bar_x = match edge {
+            DockEdge::Left => 2.5 * scale,
+            DockEdge::Right => w - bar_w - 2.5 * scale,
+        };
+        let bar_rect = RectF::new(bar_x, 22.0 * scale, bar_w, h - 44.0 * scale);
+        let bar_color = if hovered {
+            COLOR_ACCENT_SOFT
+        } else {
+            COLOR_DOCK_GRIP_IDLE
+        };
+        fill_rounded_rect(pixmap, bar_rect, bar_w * 0.5, bar_color);
+
+        let has_items = !state.items.is_empty();
+        let chevron_cy = if has_items { h * 0.36 } else { h * 0.5 };
+        let cx = w * 0.5
+            + match edge {
+                DockEdge::Left => 1.5 * scale,
+                DockEdge::Right => -1.5 * scale,
+            };
+        let arm = 3.8 * scale;
+        let dir = match edge {
+            DockEdge::Left => 1.0,
+            DockEdge::Right => -1.0,
+        };
+
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - dir * arm * 0.5, chevron_cy - arm);
+        pb.line_to(cx + dir * arm * 0.5, chevron_cy);
+        pb.line_to(cx - dir * arm * 0.5, chevron_cy + arm);
+        if let Some(path) = pb.finish() {
+            let stroke = Stroke {
+                width: (1.7 * scale).max(1.2),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            let [r, g, b, a] = if hovered {
+                COLOR_TEXT_PRIMARY
+            } else {
+                COLOR_TEXT_SECONDARY
+            };
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(r, g, b, a);
+            paint.anti_alias = true;
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+
+        if has_items {
+            let badge_rect = RectF::new(
+                4.0 * scale,
+                h * 0.58,
+                (w - 8.0 * scale).max(16.0 * scale),
+                18.0 * scale,
+            );
+            fill_rounded_rect(pixmap, badge_rect, badge_rect.h * 0.5, COLOR_ACCENT);
+            let label = if state.items.len() > 99 {
+                "99+".to_string()
+            } else {
+                state.items.len().to_string()
+            };
+            self.font.draw_text_centered(
+                pixmap,
+                &label,
+                badge_rect,
+                10.5 * scale,
+                COLOR_TEXT_PRIMARY,
+            );
+        }
+    }
 }
 
 impl Default for Renderer {
@@ -691,21 +915,159 @@ impl Default for Renderer {
     }
 }
 
+fn build_card_path(rect: RectF, radius: f32, view_mode: ShelfViewMode) -> Option<Path> {
+    match view_mode {
+        ShelfViewMode::DockedTab(DockEdge::Left) => {
+            build_asymmetric_rounded_rect_path(rect, 0.0, radius, radius, 0.0)
+        }
+        ShelfViewMode::DockedTab(DockEdge::Right) => {
+            build_asymmetric_rounded_rect_path(rect, radius, 0.0, 0.0, radius)
+        }
+        ShelfViewMode::CompactSquare | ShelfViewMode::ExpandedList => {
+            build_rounded_rect_path(rect, radius)
+        }
+    }
+}
+
+fn draw_outer_shadow(
+    win_pixmap: &mut Pixmap,
+    card_rect: RectF,
+    view_mode: ShelfViewMode,
+    dpi: u32,
+    scale: f32,
+) {
+    let radius = LayoutEngine::corner_radius(view_mode, dpi);
+    let layers = 10;
+    for i in 0..layers {
+        let t = i as f32 / (layers - 1) as f32;
+        let spread = (9.5 - 9.0 * t) * scale;
+        let dy = (5.0 - 4.0 * t) * scale;
+        let alpha = (3.0 + 11.0 * t * t).round().clamp(1.0, 20.0) as u8;
+
+        let (x, w, tl, tr, br, bl) = match view_mode {
+            ShelfViewMode::DockedTab(DockEdge::Left) => (
+                card_rect.x,
+                card_rect.w + spread,
+                0.0,
+                radius + spread * 0.6,
+                radius + spread * 0.6,
+                0.0,
+            ),
+            ShelfViewMode::DockedTab(DockEdge::Right) => (
+                card_rect.x - spread,
+                card_rect.w + spread,
+                radius + spread * 0.6,
+                0.0,
+                0.0,
+                radius + spread * 0.6,
+            ),
+            ShelfViewMode::CompactSquare | ShelfViewMode::ExpandedList => (
+                card_rect.x - spread,
+                card_rect.w + spread * 2.0,
+                radius + spread * 0.6,
+                radius + spread * 0.6,
+                radius + spread * 0.6,
+                radius + spread * 0.6,
+            ),
+        };
+        let shadow_rect = RectF::new(x, card_rect.y - spread + dy, w, card_rect.h + spread * 2.0);
+        if let Some(path) = build_asymmetric_rounded_rect_path(shadow_rect, tl, tr, br, bl) {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(0, 0, 0, alpha);
+            paint.anti_alias = true;
+            win_pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // Clear shadow behind the translucent card interior to prevent double-darkening.
+    let inset = (1.0 * scale).max(1.0);
+    let inner_rect = RectF::new(
+        card_rect.x
+            + match view_mode {
+                ShelfViewMode::DockedTab(DockEdge::Left) => 0.0,
+                _ => inset,
+            },
+        card_rect.y + inset,
+        (card_rect.w
+            - match view_mode {
+                ShelfViewMode::DockedTab(_) => inset,
+                _ => inset * 2.0,
+            })
+        .max(0.0),
+        (card_rect.h - inset * 2.0).max(0.0),
+    );
+    if let Some(clear_path) = build_card_path(inner_rect, (radius - inset).max(0.0), view_mode) {
+        let clear_paint = Paint {
+            blend_mode: BlendMode::Clear,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        win_pixmap.fill_path(
+            &clear_path,
+            &clear_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
 fn draw_card_shell(pixmap: &mut Pixmap, state: &PaintState<'_>, size: SizeI, scale: f32) {
     let radius = LayoutEngine::corner_radius(state.view_mode, state.dpi);
     let full_rect = RectF::new(0.0, 0.0, size.width as f32, size.height as f32);
 
-    fill_rounded_rect_gradient(
+    if let Some(fill_path) = build_card_path(full_rect, radius, state.view_mode) {
+        let c0 = Color::from_rgba8(
+            COLOR_CARD_BG_TOP[0],
+            COLOR_CARD_BG_TOP[1],
+            COLOR_CARD_BG_TOP[2],
+            COLOR_CARD_BG_TOP[3],
+        );
+        let c1 = Color::from_rgba8(
+            COLOR_CARD_BG_BOTTOM[0],
+            COLOR_CARD_BG_BOTTOM[1],
+            COLOR_CARD_BG_BOTTOM[2],
+            COLOR_CARD_BG_BOTTOM[3],
+        );
+        if let Some(shader) = LinearGradient::new(
+            Point::from_xy(full_rect.x, full_rect.y),
+            Point::from_xy(full_rect.x, full_rect.y + full_rect.h),
+            vec![GradientStop::new(0.0, c0), GradientStop::new(1.0, c1)],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            };
+            paint.force_hq_pipeline = true;
+            pixmap.fill_path(
+                &fill_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // Subtle 2-layer obsidian rim: 1 px dark outer edge + 1 px faint neutral highlight inside.
+    let rim_w = (1.0 * scale).max(1.0);
+    stroke_card_path(
         pixmap,
         full_rect,
         radius,
-        COLOR_CARD_BG_TOP,
-        COLOR_CARD_BG_BOTTOM,
+        rim_w,
+        state.view_mode,
+        COLOR_RIM_OUTER,
     );
-
-    // Double Glass Rim: 1 px dark outer stroke + 1 px inner ice-blue highlight.
-    let rim_w = (1.0 * scale).max(1.0);
-    stroke_rounded_rect(pixmap, full_rect, radius, rim_w, COLOR_RIM_OUTER);
 
     let inner_rect = RectF::new(
         rim_w,
@@ -713,11 +1075,12 @@ fn draw_card_shell(pixmap: &mut Pixmap, state: &PaintState<'_>, size: SizeI, sca
         (full_rect.w - 2.0 * rim_w).max(0.0),
         (full_rect.h - 2.0 * rim_w).max(0.0),
     );
-    stroke_rounded_rect(
+    stroke_card_path(
         pixmap,
         inner_rect,
         (radius - rim_w).max(0.0),
         rim_w,
+        state.view_mode,
         COLOR_RIM_INNER,
     );
 
@@ -728,134 +1091,144 @@ fn draw_card_shell(pixmap: &mut Pixmap, state: &PaintState<'_>, size: SizeI, sca
             (full_rect.w - 4.0 * scale).max(0.0),
             (full_rect.h - 4.0 * scale).max(0.0),
         );
-        stroke_rounded_rect(
+        stroke_card_path(
             pixmap,
             halo_rect,
             (radius - 2.0 * scale).max(0.0),
             (3.0 * scale).max(1.5),
-            [0x38, 0xBD, 0xF8, 42],
+            state.view_mode,
+            COLOR_ACCENT_HALO,
         );
-        stroke_rounded_rect_gradient(
+        stroke_card_path(
             pixmap,
             full_rect,
             radius,
-            (2.0 * scale).max(1.5),
-            COLOR_ACCENT_CYAN,
-            COLOR_ACCENT_ROYAL,
+            (1.8 * scale).max(1.3),
+            state.view_mode,
+            COLOR_ACCENT_SOFT,
         );
     } else if let Some((kind, until)) = state.border_pulse {
         if state.now < until {
             let t = ((until - state.now).as_secs_f32() / BORDER_PULSE_DURATION.as_secs_f32())
                 .clamp(0.0, 1.0);
             let base_rgb = match kind {
-                PulseKind::Added => COLOR_ACCENT_CYAN,
+                PulseKind::Added => COLOR_ACCENT_SOFT,
                 PulseKind::Duplicate => COLOR_AMBER_PULSE,
             };
-            let outer_alpha = (230.0 * t).round().clamp(0.0, 255.0) as u8;
-            let glow_alpha = (55.0 * t).round().clamp(0.0, 255.0) as u8;
+            let outer_alpha = (220.0 * t).round().clamp(0.0, 255.0) as u8;
+            let glow_alpha = (46.0 * t).round().clamp(0.0, 255.0) as u8;
             let glow_rect = RectF::new(
                 2.0 * scale,
                 2.0 * scale,
                 (full_rect.w - 4.0 * scale).max(0.0),
                 (full_rect.h - 4.0 * scale).max(0.0),
             );
-            stroke_rounded_rect(
+            stroke_card_path(
                 pixmap,
                 glow_rect,
                 (radius - 2.0 * scale).max(0.0),
-                (3.5 * scale).max(1.5),
+                (3.0 * scale).max(1.5),
+                state.view_mode,
                 [base_rgb[0], base_rgb[1], base_rgb[2], glow_alpha],
             );
-            stroke_rounded_rect(
+            stroke_card_path(
                 pixmap,
                 full_rect,
                 radius,
-                (2.0 * scale).max(1.5),
+                (1.8 * scale).max(1.3),
+                state.view_mode,
                 [base_rgb[0], base_rgb[1], base_rgb[2], outer_alpha],
             );
         }
     }
 }
 
-fn draw_chrome_buttons(pixmap: &mut Pixmap, state: &PaintState<'_>, scale: f32) {
-    let rim_w = (1.0 * scale).max(1.0);
+fn stroke_card_path(
+    pixmap: &mut Pixmap,
+    rect: RectF,
+    radius: f32,
+    width: f32,
+    view_mode: ShelfViewMode,
+    rgba: [u8; 4],
+) {
+    let inset = width * 0.5;
+    let inner = RectF::new(
+        rect.x + inset,
+        rect.y + inset,
+        (rect.w - width).max(0.0),
+        (rect.h - width).max(0.0),
+    );
+    let Some(path) = build_card_path(inner, (radius - inset).max(0.0), view_mode) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    paint.anti_alias = true;
+    let stroke = Stroke {
+        width,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
 
-    // Top-left Hide button (`×`)
+fn draw_chrome_buttons(pixmap: &mut Pixmap, state: &PaintState<'_>, scale: f32) {
+    // Top-left Hide button (`×`) — borderless ghost at rest, soft red hover.
     let hide_rect = LayoutEngine::hide_btn_rect(state.view_mode, state.dpi);
     let hide_hovered = state.hovered_target == HitTarget::HideBtn;
-    let (hide_fill, hide_rim) = if hide_hovered {
-        (COLOR_BTN_CLOSE_HOVER_FILL, COLOR_BTN_CLOSE_HOVER_RIM)
-    } else {
-        (COLOR_BTN_IDLE_FILL, COLOR_BTN_IDLE_RIM)
-    };
-    fill_rounded_rect(pixmap, hide_rect, hide_rect.h * 0.5, hide_fill);
-    stroke_rounded_rect(pixmap, hide_rect, hide_rect.h * 0.5, rim_w, hide_rim);
+    if hide_hovered {
+        fill_rounded_rect(pixmap, hide_rect, hide_rect.h * 0.5, COLOR_CLOSE_HOVER_FILL);
+    }
     draw_cross_glyph(
         pixmap,
         hide_rect,
-        (1.5 * scale).max(1.0),
+        (1.4 * scale).max(1.0),
         if hide_hovered {
-            COLOR_TEXT_PRIMARY
+            COLOR_CLOSE_HOVER_GLYPH
         } else {
             COLOR_TEXT_SECONDARY
         },
     );
 
-    // Top-right Pin button (`KeepOpenBtn`)
+    // Top-right Pin button (`KeepOpenBtn`) — ghost when idle, calm blue tint when pinned.
     let pin_rect = LayoutEngine::keep_open_btn_rect(state.view_mode, state.dpi);
     let pin_hovered = state.hovered_target == HitTarget::KeepOpenBtn;
     if state.keep_open {
-        let top = if pin_hovered {
-            [0x56, 0xCC, 0xFC, 255]
+        let fill = if pin_hovered {
+            COLOR_ACCENT_TINT_HOVER
         } else {
-            COLOR_ACCENT_CYAN
-        };
-        let bot = if pin_hovered {
-            [0x3B, 0x82, 0xF6, 255]
-        } else {
-            COLOR_ACCENT_ROYAL
-        };
-        fill_rounded_rect_gradient(pixmap, pin_rect, pin_rect.h * 0.5, top, bot);
-        stroke_rounded_rect(
-            pixmap,
-            pin_rect,
-            pin_rect.h * 0.5,
-            rim_w,
-            [0xBA, 0xE6, 0xFD, 160],
-        );
-    } else {
-        let (fill, rim) = if pin_hovered {
-            (COLOR_BTN_HOVER_FILL, COLOR_BTN_HOVER_RIM)
-        } else {
-            (COLOR_BTN_IDLE_FILL, COLOR_BTN_IDLE_RIM)
+            COLOR_ACCENT_TINT_FILL
         };
         fill_rounded_rect(pixmap, pin_rect, pin_rect.h * 0.5, fill);
-        stroke_rounded_rect(pixmap, pin_rect, pin_rect.h * 0.5, rim_w, rim);
+    } else if pin_hovered {
+        fill_rounded_rect(pixmap, pin_rect, pin_rect.h * 0.5, COLOR_CHROME_HOVER_FILL);
     }
     draw_pin_glyph(
         pixmap,
         pin_rect,
         state.keep_open,
         scale,
-        if state.keep_open || pin_hovered {
+        if state.keep_open {
+            COLOR_ACCENT_SOFT
+        } else if pin_hovered {
             COLOR_TEXT_PRIMARY
         } else {
             COLOR_TEXT_SECONDARY
         },
     );
 
-    // Conditional Expand / Collapse toggle button
+    // Conditional Expand / Collapse toggle button — borderless ghost at rest.
     if let Some(toggle_rect) =
         LayoutEngine::toggle_expand_btn_rect(state.view_mode, state.items.len(), state.dpi)
     {
         let hovered = state.hovered_target == HitTarget::ToggleExpandBtn;
-        let (fill, rim) = if hovered {
-            (COLOR_BTN_HOVER_FILL, COLOR_BTN_HOVER_RIM)
-        } else {
-            (COLOR_BTN_IDLE_FILL, COLOR_BTN_IDLE_RIM)
-        };
-        fill_rounded_rect(pixmap, toggle_rect, toggle_rect.h * 0.5, fill);
-        stroke_rounded_rect(pixmap, toggle_rect, toggle_rect.h * 0.5, rim_w, rim);
+        if hovered {
+            fill_rounded_rect(
+                pixmap,
+                toggle_rect,
+                toggle_rect.h * 0.5,
+                COLOR_CHROME_HOVER_FILL,
+            );
+        }
         let glyph_color = if hovered {
             COLOR_TEXT_PRIMARY
         } else {
@@ -868,6 +1241,7 @@ fn draw_chrome_buttons(pixmap: &mut Pixmap, state: &PaintState<'_>, scale: f32) 
             ShelfViewMode::ExpandedList => {
                 draw_collapse_square_glyph(pixmap, toggle_rect, scale, glyph_color);
             }
+            ShelfViewMode::DockedTab(_) => {}
         }
     }
 }
@@ -880,21 +1254,13 @@ fn draw_pill_button(
     hovered: bool,
     scale: f32,
 ) {
-    let (fill, rim) = if hovered {
-        (COLOR_BTN_HOVER_FILL, COLOR_BTN_HOVER_RIM)
+    let (fill, text_color) = if hovered {
+        (COLOR_PILL_HOVER_FILL, COLOR_TEXT_PRIMARY)
     } else {
-        (COLOR_BTN_IDLE_FILL, COLOR_BTN_IDLE_RIM)
+        (COLOR_PILL_IDLE_FILL, COLOR_TEXT_PILL_IDLE)
     };
-    let radius = rect.h * 0.5;
-    fill_rounded_rect(pixmap, rect, radius, fill);
-    stroke_rounded_rect(pixmap, rect, radius, (1.0 * scale).max(1.0), rim);
-    font.draw_text_centered(
-        pixmap,
-        label,
-        rect,
-        FONT_SIZE_UI * scale,
-        COLOR_TEXT_PRIMARY,
-    );
+    fill_rounded_rect(pixmap, rect, rect.h * 0.5, fill);
+    font.draw_text_centered(pixmap, label, rect, FONT_SIZE_UI * scale, text_color);
 }
 
 fn draw_mode_chip(
@@ -909,192 +1275,64 @@ fn draw_mode_chip(
     let rim_w = (1.0 * scale).max(1.0);
     match mode {
         TextDragMode::File => {
-            let top = if hovered {
-                [0x56, 0xCC, 0xFC, 255]
+            let fill = if hovered {
+                COLOR_ACCENT_TINT_HOVER
             } else {
-                COLOR_ACCENT_CYAN
+                COLOR_ACCENT_TINT_FILL
             };
-            let bot = if hovered {
-                [0x3B, 0x82, 0xF6, 255]
-            } else {
-                COLOR_ACCENT_ROYAL
-            };
-            fill_rounded_rect_gradient(pixmap, rect, radius, top, bot);
-            stroke_rounded_rect(pixmap, rect, radius, rim_w, [0xBA, 0xE6, 0xFD, 150]);
+            fill_rounded_rect(pixmap, rect, radius, fill);
+            stroke_rounded_rect(pixmap, rect, radius, rim_w, COLOR_ACCENT_TINT_RIM);
             font.draw_text_centered(
                 pixmap,
                 "File",
                 rect,
                 FONT_SIZE_UI * scale,
-                COLOR_TEXT_PRIMARY,
+                COLOR_TEXT_FILE_CHIP,
             );
         }
         TextDragMode::Text => {
-            let (fill, rim) = if hovered {
-                (COLOR_BTN_HOVER_FILL, COLOR_BTN_HOVER_RIM)
+            let (fill, text_color) = if hovered {
+                (COLOR_CHIP_TEXT_HOVER_FILL, COLOR_TEXT_PRIMARY)
             } else {
-                (COLOR_BTN_IDLE_FILL, [0x38, 0xBD, 0xF8, 90])
+                (COLOR_CHIP_TEXT_IDLE_FILL, COLOR_TEXT_PILL_IDLE)
             };
             fill_rounded_rect(pixmap, rect, radius, fill);
-            stroke_rounded_rect(pixmap, rect, radius, rim_w, rim);
-            font.draw_text_centered(
-                pixmap,
-                "Text",
-                rect,
-                FONT_SIZE_UI * scale,
-                COLOR_TEXT_PRIMARY,
-            );
+            font.draw_text_centered(pixmap, "Text", rect, FONT_SIZE_UI * scale, text_color);
         }
     }
 }
 
-fn draw_icon_tile(pixmap: &mut Pixmap, rect: RectF, radius: f32, angle_deg: f32) {
-    let Some(mut path) = build_rounded_rect_path(rect, radius) else {
-        return;
-    };
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    if angle_deg.abs() > 0.01 {
-        let Some(rotated) = path.transform(Transform::from_rotate_at(angle_deg, cx, cy)) else {
-            return;
+fn draw_floating_icon_shadow(
+    pixmap: &mut Pixmap,
+    rect: RectF,
+    radius: f32,
+    angle_deg: f32,
+    scale: f32,
+) {
+    let layers = [(2.6, 2.8, 22_u8), (1.4, 1.8, 32_u8), (0.4, 1.0, 36_u8)];
+    for (spread, dy, alpha) in layers {
+        let s_rect = RectF::new(
+            rect.x - spread * scale,
+            rect.y - spread * scale + dy * scale,
+            rect.w + spread * 2.0 * scale,
+            rect.h + spread * 2.0 * scale,
+        );
+        let Some(path) = build_rounded_rect_path(s_rect, radius + spread * 0.5 * scale) else {
+            continue;
         };
-        path = rotated;
-    }
-
-    let mut fill_paint = Paint::default();
-    fill_paint.set_color_rgba8(
-        COLOR_TILE_FILL[0],
-        COLOR_TILE_FILL[1],
-        COLOR_TILE_FILL[2],
-        COLOR_TILE_FILL[3],
-    );
-    fill_paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &fill_paint,
-        FillRule::Winding,
-        Transform::identity(),
-        None,
-    );
-
-    let mut rim_paint = Paint::default();
-    rim_paint.set_color_rgba8(
-        COLOR_TILE_RIM[0],
-        COLOR_TILE_RIM[1],
-        COLOR_TILE_RIM[2],
-        COLOR_TILE_RIM[3],
-    );
-    rim_paint.anti_alias = true;
-    let stroke = Stroke {
-        width: (rect.w * 0.022).max(1.0),
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&path, &rim_paint, &stroke, Transform::identity(), None);
-}
-
-fn draw_cloud_silhouette(pixmap: &mut Pixmap, scale: f32, drop_hover: bool) {
-    // Minimalist vector cloud silhouette scaled in the center of the 220x220 square.
-    // Normalized roughly to (72..148, 66..112) in 96-DPI logical coordinates.
-    let ox = 73.0 * scale;
-    let oy = 66.0 * scale;
-    let w = 74.0 * scale;
-    let h = 44.0 * scale;
-
-    let mut pb = PathBuilder::new();
-    pb.move_to(ox + 0.22 * w, oy + 0.94 * h);
-    pb.cubic_to(
-        ox + 0.06 * w,
-        oy + 0.94 * h,
-        ox + 0.01 * w,
-        oy + 0.78 * h,
-        ox + 0.04 * w,
-        oy + 0.62 * h,
-    );
-    pb.cubic_to(
-        ox + 0.07 * w,
-        oy + 0.48 * h,
-        ox + 0.16 * w,
-        oy + 0.44 * h,
-        ox + 0.21 * w,
-        oy + 0.45 * h,
-    );
-    pb.cubic_to(
-        ox + 0.21 * w,
-        oy + 0.14 * h,
-        ox + 0.41 * w,
-        oy + 0.02 * h,
-        ox + 0.54 * w,
-        oy + 0.10 * h,
-    );
-    pb.cubic_to(
-        ox + 0.62 * w,
-        oy + 0.15 * h,
-        ox + 0.65 * w,
-        oy + 0.26 * h,
-        ox + 0.66 * w,
-        oy + 0.30 * h,
-    );
-    pb.cubic_to(
-        ox + 0.78 * w,
-        oy + 0.25 * h,
-        ox + 0.88 * w,
-        oy + 0.37 * h,
-        ox + 0.87 * w,
-        oy + 0.51 * h,
-    );
-    pb.cubic_to(
-        ox + 0.97 * w,
-        oy + 0.55 * h,
-        ox + 0.99 * w,
-        oy + 0.73 * h,
-        ox + 0.94 * w,
-        oy + 0.84 * h,
-    );
-    pb.cubic_to(
-        ox + 0.90 * w,
-        oy + 0.93 * h,
-        ox + 0.82 * w,
-        oy + 0.94 * h,
-        ox + 0.76 * w,
-        oy + 0.94 * h,
-    );
-    pb.close();
-
-    let Some(path) = pb.finish() else {
-        return;
-    };
-
-    let (alpha_top, alpha_bot, stroke_alpha) = if drop_hover {
-        (165_u8, 185_u8, 220_u8)
-    } else {
-        (82_u8, 96_u8, 125_u8)
-    };
-
-    let c0 = Color::from_rgba8(
-        COLOR_ACCENT_CYAN[0],
-        COLOR_ACCENT_CYAN[1],
-        COLOR_ACCENT_CYAN[2],
-        alpha_top,
-    );
-    let c1 = Color::from_rgba8(
-        COLOR_ACCENT_ROYAL[0],
-        COLOR_ACCENT_ROYAL[1],
-        COLOR_ACCENT_ROYAL[2],
-        alpha_bot,
-    );
-    if let Some(shader) = LinearGradient::new(
-        Point::from_xy(ox, oy),
-        Point::from_xy(ox + w, oy + h),
-        vec![GradientStop::new(0.0, c0), GradientStop::new(1.0, c1)],
-        SpreadMode::Pad,
-        Transform::identity(),
-    ) {
-        let mut paint = Paint {
-            shader,
-            anti_alias: true,
-            ..Paint::default()
+        let path = if angle_deg.abs() > 0.01 {
+            let cx = s_rect.x + s_rect.w * 0.5;
+            let cy = s_rect.y + s_rect.h * 0.5;
+            let Some(rotated) = path.transform(Transform::from_rotate_at(angle_deg, cx, cy)) else {
+                continue;
+            };
+            rotated
+        } else {
+            path
         };
-        paint.force_hq_pipeline = true;
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(0, 0, 0, alpha);
+        paint.anti_alias = true;
         pixmap.fill_path(
             &path,
             &paint,
@@ -1103,21 +1341,83 @@ fn draw_cloud_silhouette(pixmap: &mut Pixmap, scale: f32, drop_hover: bool) {
             None,
         );
     }
+}
 
-    let mut rim = Paint::default();
-    rim.set_color_rgba8(
-        COLOR_ACCENT_CYAN[0],
-        COLOR_ACCENT_CYAN[1],
-        COLOR_ACCENT_CYAN[2],
-        stroke_alpha,
-    );
-    rim.anti_alias = true;
-    let stroke = Stroke {
-        width: (1.3 * scale).max(1.0),
-        line_join: LineJoin::Round,
-        ..Stroke::default()
+fn draw_empty_drop_zone(pixmap: &mut Pixmap, scale: f32, drop_hover: bool) {
+    let zone = RectF::new(22.0, 48.0, 176.0, 118.0).scale(scale);
+    let radius = 16.0 * scale;
+    let fill = if drop_hover {
+        COLOR_DROP_ZONE_HOVER_FILL
+    } else {
+        COLOR_DROP_ZONE_IDLE_FILL
     };
-    pixmap.stroke_path(&path, &rim, &stroke, Transform::identity(), None);
+    fill_rounded_rect(pixmap, zone, radius, fill);
+
+    let dash_color = if drop_hover {
+        COLOR_DROP_ZONE_HOVER_DASH
+    } else {
+        COLOR_DROP_ZONE_IDLE_DASH
+    };
+    let stroke_w = (1.3 * scale).max(1.0);
+    let inset = stroke_w * 0.5;
+    let dash_rect = RectF::new(
+        zone.x + inset,
+        zone.y + inset,
+        (zone.w - stroke_w).max(0.0),
+        (zone.h - stroke_w).max(0.0),
+    );
+    if let Some(path) = build_rounded_rect_path(dash_rect, (radius - inset).max(0.0)) {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(dash_color[0], dash_color[1], dash_color[2], dash_color[3]);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: stroke_w,
+            line_cap: LineCap::Round,
+            dash: StrokeDash::new(vec![5.0 * scale, 4.5 * scale], 0.0),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    // Minimalist Dropover-style downward arrow + open tray glyph centered above the prompt.
+    let cx = 110.0 * scale;
+    let cy = 88.0 * scale;
+    let glyph_color = if drop_hover {
+        COLOR_ACCENT_SOFT
+    } else {
+        COLOR_TEXT_TERTIARY
+    };
+    let mut pb = PathBuilder::new();
+    // Vertical arrow shaft
+    pb.move_to(cx, cy - 11.0 * scale);
+    pb.line_to(cx, cy + 4.0 * scale);
+    // Arrowhead chevron
+    pb.move_to(cx - 5.5 * scale, cy - 1.5 * scale);
+    pb.line_to(cx, cy + 4.5 * scale);
+    pb.line_to(cx + 5.5 * scale, cy - 1.5 * scale);
+    // Open tray base
+    pb.move_to(cx - 11.0 * scale, cy + 6.5 * scale);
+    pb.line_to(cx - 11.0 * scale, cy + 10.5 * scale);
+    pb.line_to(cx + 11.0 * scale, cy + 10.5 * scale);
+    pb.line_to(cx + 11.0 * scale, cy + 6.5 * scale);
+
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(
+            glyph_color[0],
+            glyph_color[1],
+            glyph_color[2],
+            glyph_color[3],
+        );
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: (1.6 * scale).max(1.1),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
 }
 
 fn draw_cross_glyph(pixmap: &mut Pixmap, rect: RectF, width: f32, rgba: [u8; 4]) {
@@ -1257,135 +1557,71 @@ fn fill_rounded_rect(pixmap: &mut Pixmap, rect: RectF, radius: f32, rgba: [u8; 4
     );
 }
 
-fn fill_rounded_rect_gradient(
-    pixmap: &mut Pixmap,
-    rect: RectF,
-    radius: f32,
-    start_rgba: [u8; 4],
-    end_rgba: [u8; 4],
-) {
-    let Some(path) = build_rounded_rect_path(rect, radius) else {
-        return;
-    };
-    let c0 = Color::from_rgba8(start_rgba[0], start_rgba[1], start_rgba[2], start_rgba[3]);
-    let c1 = Color::from_rgba8(end_rgba[0], end_rgba[1], end_rgba[2], end_rgba[3]);
-    let Some(shader) = LinearGradient::new(
-        Point::from_xy(rect.x, rect.y),
-        Point::from_xy(rect.x + rect.w, rect.y + rect.h),
-        vec![GradientStop::new(0.0, c0), GradientStop::new(1.0, c1)],
-        SpreadMode::Pad,
-        Transform::identity(),
-    ) else {
-        return;
-    };
-
-    let mut paint = Paint {
-        shader,
-        anti_alias: true,
-        ..Paint::default()
-    };
-    paint.force_hq_pipeline = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        FillRule::Winding,
-        Transform::identity(),
-        None,
-    );
-}
-
 fn stroke_rounded_rect(pixmap: &mut Pixmap, rect: RectF, radius: f32, width: f32, rgba: [u8; 4]) {
-    let inset = width * 0.5;
-    let inner = RectF::new(
-        rect.x + inset,
-        rect.y + inset,
-        (rect.w - width).max(0.0),
-        (rect.h - width).max(0.0),
-    );
-    let Some(path) = build_rounded_rect_path(inner, (radius - inset).max(0.0)) else {
-        return;
-    };
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
-    paint.anti_alias = true;
-    let stroke = Stroke {
+    stroke_card_path(
+        pixmap,
+        rect,
+        radius,
         width,
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-}
-
-fn stroke_rounded_rect_gradient(
-    pixmap: &mut Pixmap,
-    rect: RectF,
-    radius: f32,
-    width: f32,
-    start_rgba: [u8; 4],
-    end_rgba: [u8; 4],
-) {
-    let inset = width * 0.5;
-    let inner = RectF::new(
-        rect.x + inset,
-        rect.y + inset,
-        (rect.w - width).max(0.0),
-        (rect.h - width).max(0.0),
+        ShelfViewMode::CompactSquare,
+        rgba,
     );
-    let Some(path) = build_rounded_rect_path(inner, (radius - inset).max(0.0)) else {
-        return;
-    };
-    let c0 = Color::from_rgba8(start_rgba[0], start_rgba[1], start_rgba[2], start_rgba[3]);
-    let c1 = Color::from_rgba8(end_rgba[0], end_rgba[1], end_rgba[2], end_rgba[3]);
-    let Some(shader) = LinearGradient::new(
-        Point::from_xy(rect.x, rect.y),
-        Point::from_xy(rect.x + rect.w, rect.y + rect.h),
-        vec![GradientStop::new(0.0, c0), GradientStop::new(1.0, c1)],
-        SpreadMode::Pad,
-        Transform::identity(),
-    ) else {
-        return;
-    };
-
-    let mut paint = Paint {
-        shader,
-        anti_alias: true,
-        ..Paint::default()
-    };
-    paint.force_hq_pipeline = true;
-    let stroke = Stroke {
-        width,
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
 fn build_rounded_rect_path(rect: RectF, radius: f32) -> Option<Path> {
+    build_asymmetric_rounded_rect_path(rect, radius, radius, radius, radius)
+}
+
+fn build_asymmetric_rounded_rect_path(
+    rect: RectF,
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
+) -> Option<Path> {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return None;
     }
-    let r = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
-    if r <= 0.0 {
+    let max_r = (rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+    let r_tl = tl.clamp(0.0, max_r);
+    let r_tr = tr.clamp(0.0, max_r);
+    let r_br = br.clamp(0.0, max_r);
+    let r_bl = bl.clamp(0.0, max_r);
+
+    if r_tl <= 0.0 && r_tr <= 0.0 && r_br <= 0.0 && r_bl <= 0.0 {
         let mut pb = PathBuilder::new();
         pb.push_rect(Rect::from_xywh(rect.x, rect.y, rect.w, rect.h)?);
         return pb.finish();
     }
 
-    // Approximate circular corner arcs with cubic Beziers (`kappa = 0.5522848`).
-    let k = r * 0.552_284_8;
+    const KAPPA: f32 = 0.552_284_8;
     let x0 = rect.x;
     let y0 = rect.y;
     let x1 = rect.x + rect.w;
     let y1 = rect.y + rect.h;
 
     let mut pb = PathBuilder::new();
-    pb.move_to(x0 + r, y0);
-    pb.line_to(x1 - r, y0);
-    pb.cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r);
-    pb.line_to(x1, y1 - r);
-    pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
-    pb.line_to(x0 + r, y1);
-    pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
-    pb.line_to(x0, y0 + r);
-    pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+    pb.move_to(x0 + r_tl, y0);
+    pb.line_to(x1 - r_tr, y0);
+    if r_tr > 0.0 {
+        let k = r_tr * KAPPA;
+        pb.cubic_to(x1 - r_tr + k, y0, x1, y0 + r_tr - k, x1, y0 + r_tr);
+    }
+    pb.line_to(x1, y1 - r_br);
+    if r_br > 0.0 {
+        let k = r_br * KAPPA;
+        pb.cubic_to(x1, y1 - r_br + k, x1 - r_br + k, y1, x1 - r_br, y1);
+    }
+    pb.line_to(x0 + r_bl, y1);
+    if r_bl > 0.0 {
+        let k = r_bl * KAPPA;
+        pb.cubic_to(x0 + r_bl - k, y1, x0, y1 - r_bl + k, x0, y1 - r_bl);
+    }
+    pb.line_to(x0, y0 + r_tl);
+    if r_tl > 0.0 {
+        let k = r_tl * KAPPA;
+        pb.cubic_to(x0, y0 + r_tl - k, x0 + r_tl - k, y0, x0 + r_tl, y0);
+    }
     pb.close();
     pb.finish()
 }

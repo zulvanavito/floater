@@ -16,17 +16,18 @@ use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop}
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    DragDetect, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    DragDetect, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
-    HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::ComObject;
 
@@ -48,8 +49,9 @@ use crate::platform::lifecycle::{
     log_error, log_info, log_warn, trim_working_set, WAKE_MESSAGE_NAME, WINDOW_CLASS_NAME,
 };
 use crate::platform::metadata::{
-    is_local_fixed_path, normalize_path, path_exists_no_hydrate, paths_equal_ci,
-    query_file_metadata, MetadataWorker, WorkerResult,
+    heal_moved_path_by_id, is_local_fixed_path, is_thumbnail_candidate_ext, normalize_path,
+    path_exists_no_hydrate, paths_equal_ci, query_file_metadata, query_ntfs_file_id,
+    MetadataWorker, WorkerResult,
 };
 use crate::platform::mouse_hook::{
     foreground_exe_lowercase, is_fullscreen_app_active, MouseHookThread,
@@ -64,7 +66,7 @@ use crate::platform::tray::{
     TrayController, TrayMenuState, CMD_CLEAR_SHELF, CMD_CLEAR_TEMP_CACHE, CMD_EXIT, CMD_KEEP_OPEN,
     CMD_OPEN_LOGS, CMD_OPEN_SETTINGS, CMD_OPEN_TEMP_FOLDER, CMD_PASTE_CLIPBOARD,
     CMD_RELOAD_SETTINGS, CMD_RESET_POSITION, CMD_SHAKE_TOGGLE, CMD_START_WITH_WINDOWS,
-    CMD_TOGGLE_SHELF,
+    CMD_TOGGLE_DOCK, CMD_TOGGLE_SHELF,
 };
 use crate::platform::{logs_dir_path, settings_file_path, temp_drop_dir_path, to_wide_null};
 use crate::render::{PaintState, Renderer};
@@ -74,15 +76,18 @@ const WM_APP_METADATA_DONE: u32 = WM_APP + 2;
 const WM_APP_PRUNE_DONE: u32 = WM_APP + 3;
 const WM_APP_TEMP_READY: u32 = WM_APP + 4;
 const WM_APP_SHAKE_TRIGGER: u32 = WM_APP + 5;
+const WM_APP_THUMB_DONE: u32 = WM_APP + 6;
 
 const TIMER_HIGHLIGHT_EXPIRY: usize = 1;
 const TIMER_PRUNE_DELAY: usize = 2;
 const TIMER_TEMP_SWEEP: usize = 3;
 const TIMER_UI_FEEDBACK: usize = 4;
+const TIMER_DOCK_HOVER: usize = 5;
 const HIGHLIGHT_TIMER_MS: u32 = 100;
 const PRUNE_DELAY_MS: u32 = 300;
 const TEMP_SWEEP_INTERVAL_MS: u32 = 3_600_000;
 const UI_FEEDBACK_TIMER_MS: u32 = 40;
+const DOCK_HOVER_EXPAND_MS: u32 = 220;
 const CLIPBOARD_EMPTY_DURATION: Duration = Duration::from_millis(1200);
 const SHAKE_SUPPRESS_LOG_THROTTLE: Duration = Duration::from_secs(5);
 
@@ -92,6 +97,8 @@ pub struct AppState {
     pub guard: OutgoingDragGuard,
     pub settings: SettingsV1,
     pub view_mode: ShelfViewMode,
+    pub pre_dock_mode: ShelfViewMode,
+    pub dock_hover_armed: bool,
     pub pos: PointI,
     pub dpi: u32,
     pub drop_hover: bool,
@@ -170,7 +177,9 @@ impl AppWindow {
             .last_position
             .map(|p| p.monitor_dpi.max(96))
             .unwrap_or(96);
-        let init_size = LayoutEngine::card_size(ShelfViewMode::CompactSquare, init_dpi);
+        let init_win_pos =
+            LayoutEngine::window_origin(ShelfViewMode::CompactSquare, init_pos, init_dpi);
+        let init_win_size = LayoutEngine::window_size(ShelfViewMode::CompactSquare, init_dpi);
 
         // SAFETY: Creates hidden WS_POPUP layered topmost non-activating tool window.
         let hwnd = unsafe {
@@ -179,10 +188,10 @@ impl AppWindow {
                 PCWSTR(class_wide.as_ptr()),
                 w!("Floater"),
                 WS_POPUP,
-                init_pos.x,
-                init_pos.y,
-                init_size.width,
-                init_size.height,
+                init_win_pos.x,
+                init_win_pos.y,
+                init_win_size.width,
+                init_win_size.height,
                 None,
                 None,
                 hinstance,
@@ -210,6 +219,8 @@ impl AppWindow {
                 guard: OutgoingDragGuard::new(),
                 settings: initial_settings.clone(),
                 view_mode: ShelfViewMode::CompactSquare,
+                pre_dock_mode: ShelfViewMode::CompactSquare,
+                dock_hover_armed: false,
                 pos: init_pos,
                 dpi: window_dpi,
                 drop_hover: false,
@@ -278,7 +289,16 @@ impl AppWindow {
             tray.show_warning_balloon("Floater Paste Hotkey Conflict", &msg);
         }
 
-        let worker = MetadataWorker::spawn(hwnd, WM_APP_METADATA_DONE, WM_APP_PRUNE_DONE);
+        ctx.renderer
+            .borrow_mut()
+            .set_directwrite_fallback(initial_settings.directwrite_fallback);
+
+        let worker = MetadataWorker::spawn(
+            hwnd,
+            WM_APP_METADATA_DONE,
+            WM_APP_PRUNE_DONE,
+            WM_APP_THUMB_DONE,
+        );
         let temp_worker = TempDropWorker::spawn(hwnd, WM_APP_TEMP_READY, temp_dir);
         temp_worker.enqueue_sweep(HashSet::new());
         arm_timer(hwnd, TIMER_TEMP_SWEEP, TEMP_SWEEP_INTERVAL_MS);
@@ -351,14 +371,18 @@ pub fn is_drop_hover(ctx: &Rc<AppContext>) -> bool {
 }
 
 pub fn set_drop_hover(ctx: &Rc<AppContext>, hover: bool) {
-    let visible = {
+    let (expand_docked, visible) = {
         let mut st = ctx.state.borrow_mut();
         if st.drop_hover == hover {
             return;
         }
         st.drop_hover = hover;
-        st.guard.visible
+        (hover && st.view_mode.is_docked(), st.guard.visible)
     };
+    if expand_docked {
+        expand_from_dock(ctx);
+        return;
+    }
     ctx.renderer.borrow_mut().mark_dirty();
     if visible {
         repaint_if_visible(ctx);
@@ -396,11 +420,13 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                         .unwrap_or("")
                         .to_lowercase();
 
-                    let (is_dir, size_bytes) = if is_local_fixed_path(&normalized) {
-                        query_file_metadata(&normalized).unwrap_or((false, None))
+                    let (is_dir, size_bytes, file_id) = if is_local_fixed_path(&normalized) {
+                        let meta = query_file_metadata(&normalized).unwrap_or((false, None));
+                        let id = query_ntfs_file_id(&normalized);
+                        (meta.0, meta.1, id)
                     } else {
                         remote_jobs.push((normalized.clone(), norm_key.clone(), epoch));
-                        (false, None)
+                        (false, None, None)
                     };
 
                     let item = ShelfItem {
@@ -412,6 +438,7 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                         icon_key: (ext, is_dir),
                         highlight_until: None,
                         kind: ShelfItemKind::LocalPath,
+                        file_id,
                     };
 
                     match st.model.add_item(item, now) {
@@ -455,6 +482,7 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                         icon_key: ("png".to_string(), false),
                         highlight_until: None,
                         kind: ShelfItemKind::TempFile,
+                        file_id: None,
                     };
                     if matches!(st.model.add_item(dup_stub, now), DropResult::Duplicate(_)) {
                         staged_or_dup = true;
@@ -478,6 +506,7 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                                 icon_key: ("png".to_string(), false),
                                 highlight_until: None,
                                 kind: ShelfItemKind::TempFile,
+                                file_id: None,
                             };
                             match st.model.add_item(item, now) {
                                 DropResult::Added(_) => {
@@ -515,6 +544,7 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                         icon_key: ("__pending".to_string(), false),
                         highlight_until: None,
                         kind: ShelfItemKind::PendingImage { job_id },
+                        file_id: None,
                     };
 
                     match st.model.add_item(item, now) {
@@ -564,6 +594,7 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                                 icon_key: (ext, false),
                                 highlight_until: None,
                                 kind: ShelfItemKind::TempFile,
+                                file_id: None,
                             };
                             match st.model.add_item(item, now) {
                                 DropResult::Added(_) => {
@@ -602,6 +633,7 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                         url,
                         mode: TextDragMode::Text,
                     },
+                    file_id: None,
                 };
                 match st.model.add_item(item, now) {
                     DropResult::Added(_) => {
@@ -637,6 +669,7 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
                         text,
                         mode: TextDragMode::Text,
                     },
+                    file_id: None,
                 };
                 match st.model.add_item(item, now) {
                     DropResult::Added(_) => {
@@ -678,6 +711,7 @@ pub fn handle_inbound_payload(ctx: &Rc<AppContext>, payload: InboundPayload) -> 
     }
 
     if staged_or_dup {
+        enqueue_thumbnails_for_items(ctx);
         refresh_tray_tooltip(ctx);
         ctx.renderer.borrow_mut().mark_dirty();
         if has_highlight {
@@ -743,6 +777,22 @@ fn dispatch_message(
     }
 
     match msg {
+        WM_NCHITTEST => {
+            let sx = ((lparam.0 & 0xFFFF) as i16) as i32;
+            let sy = (((lparam.0 >> 16) & 0xFFFF) as i16) as i32;
+            let (pos, view_mode, dpi, header_dragging) = {
+                let st = ctx.state.borrow();
+                (st.pos, st.view_mode, st.dpi, st.header_dragging)
+            };
+            if !header_dragging {
+                let card = LayoutEngine::card_size(view_mode, dpi);
+                if sx < pos.x || sy < pos.y || sx >= pos.x + card.width || sy >= pos.y + card.height
+                {
+                    return Some(LRESULT(HTTRANSPARENT as isize));
+                }
+            }
+            None
+        }
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
         WM_LBUTTONDOWN => {
             handle_left_button_down(ctx, hwnd, lparam);
@@ -785,7 +835,7 @@ fn dispatch_message(
             handle_timer(ctx, hwnd, wparam.0);
             Some(LRESULT(0))
         }
-        WM_APP_METADATA_DONE | WM_APP_PRUNE_DONE => {
+        WM_APP_METADATA_DONE | WM_APP_PRUNE_DONE | WM_APP_THUMB_DONE => {
             handle_worker_results(ctx);
             Some(LRESULT(0))
         }
@@ -834,7 +884,7 @@ fn handle_left_button_down(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
 
     let target = {
         let st = ctx.state.borrow();
-        LayoutEngine::hit_test(x, y, current_layout_query(&st))
+        LayoutEngine::hit_test_window(x, y, current_layout_query(&st))
     };
 
     match target {
@@ -939,8 +989,21 @@ fn handle_left_button_down(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
                 }
             }
         }
+        HitTarget::RowSelect(abs_idx) => {
+            // SAFETY: Reads synchronous modifier state matching this WM_LBUTTONDOWN.
+            let (ctrl, shift) = unsafe {
+                (
+                    GetKeyState(i32::from(VK_CONTROL.0)) < 0,
+                    GetKeyState(i32::from(VK_SHIFT.0)) < 0,
+                )
+            };
+            handle_row_press_or_drag(ctx, hwnd, abs_idx, ctrl, shift);
+        }
         HitTarget::ListBody => {
-            start_list_drag(ctx, hwnd);
+            handle_list_body_press_or_drag(ctx, hwnd);
+        }
+        HitTarget::DockTab => {
+            expand_from_dock(ctx);
         }
         HitTarget::None => {}
     }
@@ -950,7 +1013,7 @@ fn handle_mouse_move(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
     let x = ((lparam.0 & 0xFFFF) as i16) as f32;
     let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32;
 
-    let (dragging_pos, hover_update) = {
+    let (dragging_pos, hover_update, dock_timer_action) = {
         let mut st = ctx.state.borrow_mut();
         if st.header_dragging {
             let mut cursor = POINT::default();
@@ -970,20 +1033,49 @@ fn handle_mouse_move(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
                 y: next.y,
                 monitor_dpi: st.dpi,
             });
-            (Some(next), None)
+            let win_pos = LayoutEngine::window_origin(st.view_mode, next, st.dpi);
+            (Some(win_pos), None, None)
         } else {
             let need_track = !st.tracking_mouse_leave;
             if need_track {
                 st.tracking_mouse_leave = true;
             }
-            let next_target = LayoutEngine::hit_test(x, y, current_layout_query(&st));
+            let next_target = LayoutEngine::hit_test_window(x, y, current_layout_query(&st));
             let changed = st.hovered_target != next_target;
             if changed {
                 st.hovered_target = next_target;
             }
-            (None, Some((need_track, changed, st.guard.visible)))
+            let dock_action = if next_target == HitTarget::DockTab && st.view_mode.is_docked() {
+                if !st.dock_hover_armed {
+                    st.dock_hover_armed = true;
+                    Some(true)
+                } else {
+                    None
+                }
+            } else if st.dock_hover_armed {
+                st.dock_hover_armed = false;
+                Some(false)
+            } else {
+                None
+            };
+            (
+                None,
+                Some((need_track, changed, st.guard.visible)),
+                dock_action,
+            )
         }
     };
+
+    if let Some(arm_hover) = dock_timer_action {
+        if arm_hover {
+            arm_timer(hwnd, TIMER_DOCK_HOVER, DOCK_HOVER_EXPAND_MS);
+        } else {
+            // SAFETY: Stops hover auto-expand timer when pointer leaves dock tab.
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_DOCK_HOVER);
+            }
+        }
+    }
 
     if let Some(next_pos) = dragging_pos {
         // Borrow released prior to SetWindowPos to avoid synchronous WndProc re-entrancy.
@@ -1022,17 +1114,25 @@ fn handle_mouse_move(ctx: &Rc<AppContext>, hwnd: HWND, lparam: LPARAM) {
 }
 
 fn handle_mouse_leave(ctx: &Rc<AppContext>) {
-    let (changed, visible) = {
+    let (changed, visible, kill_dock_hover) = {
         let mut st = ctx.state.borrow_mut();
         st.tracking_mouse_leave = false;
+        let kill_hover = st.dock_hover_armed;
+        st.dock_hover_armed = false;
         if st.hovered_target != HitTarget::None {
             st.hovered_target = HitTarget::None;
-            (true, st.guard.visible)
+            (true, st.guard.visible, kill_hover)
         } else {
-            (false, st.guard.visible)
+            (false, st.guard.visible, kill_hover)
         }
     };
 
+    if kill_dock_hover {
+        // SAFETY: Cancels pending hover expand timer once cursor leaves window.
+        unsafe {
+            let _ = KillTimer(ctx.hwnd, TIMER_DOCK_HOVER);
+        }
+    }
     if changed && visible {
         ctx.renderer.borrow_mut().mark_dirty();
         repaint_if_visible(ctx);
@@ -1040,16 +1140,29 @@ fn handle_mouse_leave(ctx: &Rc<AppContext>) {
 }
 
 fn handle_capture_changed(ctx: &Rc<AppContext>) {
-    let commit_args = {
+    let (snap_edge, commit_args) = {
         let mut st = ctx.state.borrow_mut();
         if !st.header_dragging {
             return;
         }
         st.header_dragging = false;
+        let snap_edge = if st.settings.edge_docking && !st.view_mode.is_docked() {
+            let card_px = LayoutEngine::card_size(st.view_mode, st.dpi);
+            let (_, work_area) = monitor_metrics_for_point(POINT {
+                x: st.pos.x + card_px.width / 2,
+                y: st.pos.y + card_px.height / 2,
+            });
+            LayoutEngine::detect_dock_edge(card_px, st.pos, work_area, st.dpi)
+        } else {
+            None
+        };
         (
-            st.settings.keep_open,
-            st.settings.shake_enabled,
-            st.settings.last_position,
+            snap_edge,
+            (
+                st.settings.keep_open,
+                st.settings.shake_enabled,
+                st.settings.last_position,
+            ),
         )
     };
     persist_ui_and_shake_state(
@@ -1058,6 +1171,9 @@ fn handle_capture_changed(ctx: &Rc<AppContext>) {
         commit_args.1,
         commit_args.2,
     );
+    if let Some(edge) = snap_edge {
+        dock_to_edge(ctx, edge);
+    }
 }
 
 fn handle_mouse_wheel(ctx: &Rc<AppContext>, wparam: WPARAM) {
@@ -1092,13 +1208,93 @@ fn handle_mouse_wheel(ctx: &Rc<AppContext>, wparam: WPARAM) {
     }
 }
 
-fn start_list_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
+fn detect_drag_threshold(hwnd: HWND) -> bool {
+    let mut screen_pt = POINT::default();
+    // SAFETY: Standard Win32 drag-threshold detection before entering OLE modal loop.
+    unsafe {
+        let _ = GetCursorPos(&mut screen_pt);
+        DragDetect(hwnd, screen_pt).as_bool()
+    }
+}
+
+fn handle_row_press_or_drag(
+    ctx: &Rc<AppContext>,
+    hwnd: HWND,
+    abs_idx: usize,
+    ctrl: bool,
+    shift: bool,
+) {
+    let (should_abort, switched_to_single, visible) = {
+        let mut st = ctx.state.borrow_mut();
+        if st.model.is_empty() || st.guard.is_dragging_out || abs_idx >= st.model.len() {
+            (true, false, false)
+        } else if !ctrl && !shift && st.model.selected_count() > 0 && !st.model.is_selected(abs_idx)
+        {
+            let changed = st.model.select_single(abs_idx);
+            (false, changed, st.guard.visible)
+        } else {
+            (false, false, st.guard.visible)
+        }
+    };
+    if should_abort {
+        return;
+    }
+
+    if switched_to_single && visible {
+        ctx.renderer.borrow_mut().mark_dirty();
+        repaint_if_visible(ctx);
+    }
+
+    if detect_drag_threshold(hwnd) {
+        execute_outgoing_drag(ctx, hwnd);
+        return;
+    }
+
+    if !switched_to_single {
+        let (changed, visible) = {
+            let mut st = ctx.state.borrow_mut();
+            (
+                st.model.apply_row_click(abs_idx, ctrl, shift),
+                st.guard.visible,
+            )
+        };
+        if changed && visible {
+            ctx.renderer.borrow_mut().mark_dirty();
+            repaint_if_visible(ctx);
+        }
+    }
+}
+
+fn handle_list_body_press_or_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
+    {
+        let st = ctx.state.borrow();
+        if st.model.is_empty() || st.guard.is_dragging_out {
+            return;
+        }
+    }
+
+    if detect_drag_threshold(hwnd) {
+        execute_outgoing_drag(ctx, hwnd);
+        return;
+    }
+
+    let (changed, visible) = {
+        let mut st = ctx.state.borrow_mut();
+        (st.model.clear_selection(), st.guard.visible)
+    };
+    if changed && visible {
+        ctx.renderer.borrow_mut().mark_dirty();
+        repaint_if_visible(ctx);
+    }
+}
+
+fn execute_outgoing_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
     let pending_blocked = {
         let mut st = ctx.state.borrow_mut();
         if st.model.is_empty() || st.guard.is_dragging_out {
             return;
         }
-        if st.model.has_pending_items() {
+        if st.model.active_has_pending_items() {
             true
         } else {
             st.guard.begin_outgoing_drag();
@@ -1115,36 +1311,33 @@ fn start_list_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
         return;
     }
 
-    let mut screen_pt = POINT::default();
-    // SAFETY: Standard Win32 drag-threshold detection before entering OLE modal loop.
-    let started = unsafe {
-        let _ = GetCursorPos(&mut screen_pt);
-        DragDetect(hwnd, screen_pt).as_bool()
-    };
-
-    if !started {
-        let deferred = ctx.state.borrow_mut().guard.end_outgoing_drag();
-        run_deferred_commands(ctx, deferred);
-        return;
-    }
-
     flush_local_prune_if_needed(ctx);
 
     let prepared = {
         let mut st = ctx.state.borrow_mut();
-        if st.model.is_empty() {
+        let drag_indices = st.model.active_drag_indices();
+        if drag_indices.is_empty() {
             let deferred = st.guard.end_outgoing_drag();
             drop(st);
             run_deferred_commands(ctx, deferred);
             return;
         }
-        prepare_outbound_payload(&mut st.model, &ctx.temp_dir).map(|payload| {
-            let items = st.model.items().to_vec();
-            (items, payload, st.dpi)
+        prepare_outbound_payload(&mut st.model, &drag_indices, &ctx.temp_dir).map(|payload| {
+            let drag_items: Vec<ShelfItem> = drag_indices
+                .iter()
+                .filter_map(|&idx| st.model.items().get(idx).cloned())
+                .collect();
+            (
+                drag_indices,
+                drag_items,
+                payload,
+                st.settings.thumbnails_enabled,
+                st.dpi,
+            )
         })
     };
 
-    let (items_snapshot, payload, dpi) = match prepared {
+    let (drag_indices, items_snapshot, payload, thumbnails_enabled, dpi) = match prepared {
         Ok(res) => res,
         Err(err) => {
             log_error(&format!(
@@ -1157,10 +1350,10 @@ fn start_list_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
         }
     };
 
-    let preview = ctx
-        .renderer
-        .borrow_mut()
-        .render_drag_preview(&items_snapshot, dpi);
+    let preview =
+        ctx.renderer
+            .borrow_mut()
+            .render_drag_preview(&items_snapshot, thumbnails_enabled, dpi);
     let Ok(drag_image) = preview else {
         let deferred = ctx.state.borrow_mut().guard.end_outgoing_drag();
         run_deferred_commands(ctx, deferred);
@@ -1175,31 +1368,44 @@ fn start_list_drag(ctx: &Rc<AppContext>, hwnd: HWND) {
         }
     };
 
-    let (keep_open, hide_now, arm_prune_timer, deferred) = {
+    let (keep_open, hide_now, arm_prune_timer, refresh_after, deferred) = {
         let mut st = ctx.state.borrow_mut();
         let deferred = st.guard.end_outgoing_drag();
         let keep_open = st.settings.keep_open;
+        let is_full_batch = drag_indices.len() >= st.model.len();
 
         match outcome {
-            DragOutcome::Cancelled => (keep_open, false, false, deferred),
+            DragOutcome::Cancelled => (keep_open, false, false, false, deferred),
             DragOutcome::DroppedCopy | DragOutcome::DroppedMove if !keep_open => {
-                st.model.clear();
-                st.view_mode = ShelfViewMode::CompactSquare;
-                st.pending_anim_start = None;
-                st.guard.reconcile_pending = false;
-                st.guard.bump_clear_epoch();
-                (false, true, false, deferred)
+                if is_full_batch {
+                    st.model.clear();
+                    st.view_mode = ShelfViewMode::CompactSquare;
+                    st.pending_anim_start = None;
+                    st.guard.reconcile_pending = false;
+                    st.guard.bump_clear_epoch();
+                } else {
+                    st.model.remove_indices(&drag_indices);
+                    if !st.model.has_pending_items() {
+                        st.pending_anim_start = None;
+                    }
+                    st.view_mode = st.view_mode.normalize(st.model.len());
+                    st.hovered_target = HitTarget::None;
+                }
+                (false, true, false, true, deferred)
             }
             DragOutcome::DroppedMove => {
                 st.guard.reconcile_pending = true;
-                (true, false, true, deferred)
+                (true, false, true, false, deferred)
             }
-            DragOutcome::DroppedCopy => (true, false, false, deferred),
+            DragOutcome::DroppedCopy => (true, false, false, false, deferred),
         }
     };
 
-    if hide_now {
+    if refresh_after {
+        refresh_tray_tooltip(ctx);
         ctx.renderer.borrow_mut().mark_dirty();
+    }
+    if hide_now {
         hide_shelf(ctx);
     } else if arm_prune_timer && keep_open {
         arm_timer(hwnd, TIMER_PRUNE_DELAY, PRUNE_DELAY_MS);
@@ -1241,16 +1447,30 @@ fn handle_timer(ctx: &Rc<AppContext>, hwnd: HWND, timer_id: usize) {
                 return;
             }
             st.guard.reconcile_pending = false;
-            let entries: Vec<(String, PathBuf)> = st
+            let entries: Vec<(String, PathBuf, Option<floater::core::model::NtfsFileId>)> = st
                 .model
                 .items()
                 .iter()
                 .filter(|i| matches!(i.kind, ShelfItemKind::LocalPath | ShelfItemKind::TempFile))
-                .map(|i| (i.normalized_key.clone(), i.raw_path.clone()))
+                .map(|i| (i.normalized_key.clone(), i.raw_path.clone(), i.file_id))
                 .collect();
             let epoch = st.guard.clear_epoch;
             if let Some(worker) = st.worker.as_ref() {
                 worker.enqueue_prune(entries, epoch);
+            }
+        }
+        TIMER_DOCK_HOVER => {
+            // SAFETY: One-shot edge-dock hover expansion timer.
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_DOCK_HOVER);
+            }
+            let should_expand = {
+                let mut st = ctx.state.borrow_mut();
+                st.dock_hover_armed = false;
+                st.guard.visible && st.view_mode.is_docked()
+            };
+            if should_expand {
+                expand_from_dock(ctx);
             }
         }
         TIMER_TEMP_SWEEP => {
@@ -1306,6 +1526,7 @@ fn handle_timer(ctx: &Rc<AppContext>, hwnd: HWND, timer_id: usize) {
 fn handle_worker_results(ctx: &Rc<AppContext>) {
     let mut changed = false;
     let mut size_changed = false;
+    let mut thumbs_to_insert: Vec<(String, Vec<u8>)> = Vec::new();
     let visible = {
         let mut st = ctx.state.borrow_mut();
         let results = st
@@ -1334,20 +1555,63 @@ fn handle_worker_results(ctx: &Rc<AppContext>) {
                 WorkerResult::Prune {
                     clear_epoch,
                     missing_keys,
+                    healed,
                 } => {
-                    if clear_epoch == active_epoch && !missing_keys.is_empty() {
-                        let before = st.model.len();
-                        let _ = st.model.prune_missing(|p| {
-                            let path_str = p.to_string_lossy();
-                            !missing_keys
-                                .iter()
-                                .any(|missing| paths_equal_ci(missing, &path_str))
-                        });
-                        if st.model.len() != before {
-                            st.view_mode = st.view_mode.normalize(st.model.len());
-                            changed = true;
-                            size_changed = true;
+                    if clear_epoch == active_epoch {
+                        for (old_key, new_path) in healed {
+                            let new_display_name = new_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| new_path.to_string_lossy().into_owned());
+                            let new_key = new_path.to_string_lossy().to_lowercase();
+                            let new_ext = new_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            if st.model.heal_item_path(
+                                &old_key,
+                                new_path,
+                                new_display_name,
+                                new_key,
+                                new_ext,
+                            ) {
+                                changed = true;
+                            }
                         }
+
+                        if !missing_keys.is_empty() {
+                            let before = st.model.len();
+                            let _ = st.model.prune_missing(|p| {
+                                let path_str = p.to_string_lossy();
+                                !missing_keys
+                                    .iter()
+                                    .any(|missing| paths_equal_ci(missing, &path_str))
+                            });
+                            if st.model.len() != before {
+                                st.view_mode = st.view_mode.normalize(st.model.len());
+                                changed = true;
+                                size_changed = true;
+                            }
+                        }
+                    }
+                }
+                WorkerResult::Thumbnail {
+                    normalized_key,
+                    clear_epoch,
+                    rgba,
+                } => {
+                    if clear_epoch == active_epoch
+                        && st.settings.thumbnails_enabled
+                        && st
+                            .model
+                            .items()
+                            .iter()
+                            .any(|item| item.normalized_key == normalized_key)
+                    {
+                        thumbs_to_insert.push((normalized_key, rgba));
+                        changed = true;
                     }
                 }
             }
@@ -1355,6 +1619,13 @@ fn handle_worker_results(ctx: &Rc<AppContext>) {
 
         st.guard.visible
     };
+
+    if !thumbs_to_insert.is_empty() {
+        let mut renderer = ctx.renderer.borrow_mut();
+        for (key, rgba) in thumbs_to_insert {
+            renderer.insert_thumbnail(key, rgba);
+        }
+    }
 
     if changed {
         if size_changed {
@@ -1379,20 +1650,26 @@ fn handle_dpi_changed(ctx: &Rc<AppContext>, hwnd: HWND, wparam: WPARAM, lparam: 
     // SAFETY: Valid `RECT` pointer supplied by Win32 `WM_DPICHANGED`.
     let suggested = unsafe { *(lparam.0 as *const RECT) };
 
-    let (pos, size, visible) = {
+    let (win_pos, win_size, visible) = {
         let mut st = ctx.state.borrow_mut();
         st.dpi = new_dpi;
-        st.pos = PointI {
-            x: suggested.left,
-            y: suggested.top,
-        };
+        let card_pos = LayoutEngine::card_origin_from_window(
+            st.view_mode,
+            PointI {
+                x: suggested.left,
+                y: suggested.top,
+            },
+            new_dpi,
+        );
+        st.pos = card_pos;
         st.settings.last_position = Some(WindowPosition {
-            x: st.pos.x,
-            y: st.pos.y,
+            x: card_pos.x,
+            y: card_pos.y,
             monitor_dpi: new_dpi,
         });
-        let size = LayoutEngine::card_size(st.view_mode, new_dpi);
-        (st.pos, size, st.guard.visible)
+        let win_pos = LayoutEngine::window_origin(st.view_mode, card_pos, new_dpi);
+        let win_size = LayoutEngine::window_size(st.view_mode, new_dpi);
+        (win_pos, win_size, st.guard.visible)
     };
 
     ctx.renderer.borrow_mut().mark_dirty();
@@ -1403,10 +1680,10 @@ fn handle_dpi_changed(ctx: &Rc<AppContext>, hwnd: HWND, wparam: WPARAM, lparam: 
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
-                pos.x,
-                pos.y,
-                size.width,
-                size.height,
+                win_pos.x,
+                win_pos.y,
+                win_size.width,
+                win_size.height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
@@ -1428,10 +1705,11 @@ fn handle_tray_callback(ctx: &Rc<AppContext>, lparam: LPARAM) {
                         st.settings.keep_open,
                         st.settings.shake_enabled,
                         !st.model.is_empty(),
+                        st.view_mode.is_docked(),
                     )
                 })
             };
-            if let Some((visible, keep_open, shake_enabled, has_items)) = menu_info {
+            if let Some((visible, keep_open, shake_enabled, has_items, is_docked)) = menu_info {
                 let start_with_windows = is_autostart_enabled();
                 TrayController::show_context_menu(
                     ctx.hwnd,
@@ -1441,6 +1719,7 @@ fn handle_tray_callback(ctx: &Rc<AppContext>, lparam: LPARAM) {
                         shake_enabled,
                         start_with_windows,
                         has_items,
+                        is_docked,
                     },
                 );
             }
@@ -1458,6 +1737,7 @@ fn handle_menu_command(ctx: &Rc<AppContext>, hwnd: HWND, cmd_id: usize) {
         CMD_START_WITH_WINDOWS => toggle_start_with_windows(ctx),
         CMD_CLEAR_SHELF => enqueue_command(ctx, DeferredCmd::ClearAll),
         CMD_CLEAR_TEMP_CACHE => enqueue_command(ctx, DeferredCmd::ClearTempCache),
+        CMD_TOGGLE_DOCK => enqueue_command(ctx, DeferredCmd::ToggleDock),
         CMD_RESET_POSITION => enqueue_command(ctx, DeferredCmd::ResetPosition),
         CMD_OPEN_SETTINGS => {
             if let Err(err) = SettingsV1::ensure_file_exists(&ctx.settings_path) {
@@ -1510,6 +1790,7 @@ fn handle_destroy(ctx: &Rc<AppContext>, hwnd: HWND) {
         let _ = KillTimer(hwnd, TIMER_PRUNE_DELAY);
         let _ = KillTimer(hwnd, TIMER_TEMP_SWEEP);
         let _ = KillTimer(hwnd, TIMER_UI_FEEDBACK);
+        let _ = KillTimer(hwnd, TIMER_DOCK_HOVER);
         let _ = RevokeDragDrop(hwnd);
     }
 
@@ -1554,13 +1835,19 @@ fn execute_command(ctx: &Rc<AppContext>, cmd: DeferredCmd) {
             }
         }
         DeferredCmd::ShowAtCursor => {
-            let visible = ctx.state.borrow().guard.visible;
-            if visible {
+            let (visible, is_docked) = {
+                let st = ctx.state.borrow();
+                (st.guard.visible, st.view_mode.is_docked())
+            };
+            if visible && is_docked {
+                expand_from_dock(ctx);
+            } else if visible {
                 hide_shelf(ctx);
             } else {
                 show_shelf(ctx, true);
             }
         }
+        DeferredCmd::ToggleDock => toggle_dock_state(ctx),
         DeferredCmd::ClearAll => {
             let visible = {
                 let mut st = ctx.state.borrow_mut();
@@ -1600,8 +1887,12 @@ fn show_shelf(ctx: &Rc<AppContext>, near_cursor: bool) {
         let _ = GetCursorPos(&mut cursor);
     }
 
-    let (pos, size, arm_feedback) = {
+    let (win_pos, win_size, arm_feedback) = {
         let mut st = ctx.state.borrow_mut();
+        if near_cursor && st.view_mode.is_docked() {
+            st.view_mode = st.pre_dock_mode;
+        }
+        st.dock_hover_armed = false;
         st.view_mode = st.view_mode.normalize(st.model.len());
         let ref_pt = if near_cursor {
             cursor
@@ -1613,10 +1904,10 @@ fn show_shelf(ctx: &Rc<AppContext>, near_cursor: bool) {
         };
         let (mon_dpi, work_area) = monitor_metrics_for_point(ref_pt);
         st.dpi = mon_dpi;
-        let size = LayoutEngine::card_size(st.view_mode, mon_dpi);
+        let card_size = LayoutEngine::card_size(st.view_mode, mon_dpi);
         let pos = if near_cursor {
             LayoutEngine::spawn_position_near_cursor(
-                size,
+                card_size,
                 PointI {
                     x: cursor.x,
                     y: cursor.y,
@@ -1630,7 +1921,7 @@ fn show_shelf(ctx: &Rc<AppContext>, near_cursor: bool) {
                 .last_position
                 .map(|p| PointI { x: p.x, y: p.y })
                 .unwrap_or(st.pos);
-            LayoutEngine::clamp_to_work_area(size, saved, work_area)
+            LayoutEngine::clamp_to_work_area(card_size, saved, work_area)
         };
 
         st.pos = pos;
@@ -1641,10 +1932,13 @@ fn show_shelf(ctx: &Rc<AppContext>, near_cursor: bool) {
         let arm = st.border_pulse.is_some()
             || st.clipboard_empty_until.is_some()
             || st.pending_anim_start.is_some();
-        (pos, size, arm)
+        let win_pos = LayoutEngine::window_origin(st.view_mode, pos, mon_dpi);
+        let win_size = LayoutEngine::window_size(st.view_mode, mon_dpi);
+        (win_pos, win_size, arm)
     };
 
     refresh_tray_tooltip(ctx);
+    enqueue_thumbnails_for_items(ctx);
     if arm_feedback {
         arm_timer(ctx.hwnd, TIMER_UI_FEEDBACK, UI_FEEDBACK_TIMER_MS);
     }
@@ -1656,10 +1950,10 @@ fn show_shelf(ctx: &Rc<AppContext>, near_cursor: bool) {
         let _ = SetWindowPos(
             ctx.hwnd,
             HWND_TOPMOST,
-            pos.x,
-            pos.y,
-            size.width,
-            size.height,
+            win_pos.x,
+            win_pos.y,
+            win_size.width,
+            win_size.height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
@@ -1669,11 +1963,13 @@ fn hide_shelf(ctx: &Rc<AppContext>) {
     // Zero borrows held during ShowWindow(SW_HIDE) and KillTimer.
     unsafe {
         let _ = KillTimer(ctx.hwnd, TIMER_UI_FEEDBACK);
+        let _ = KillTimer(ctx.hwnd, TIMER_DOCK_HOVER);
         let _ = ShowWindow(ctx.hwnd, SW_HIDE);
     }
     {
         let mut st = ctx.state.borrow_mut();
         st.guard.visible = false;
+        st.dock_hover_armed = false;
         st.drop_hover = false;
         st.hovered_target = HitTarget::None;
         st.tracking_mouse_leave = false;
@@ -1724,6 +2020,7 @@ fn repaint_if_visible(ctx: &Rc<AppContext>) {
                 let clipboard_empty = st.clipboard_empty_until.is_some_and(|until| now < until);
                 Some((
                     st.model.items().to_vec(),
+                    st.model.selected_indices(),
                     st.view_mode,
                     st.model.scroll_offset(),
                     st.settings.keep_open,
@@ -1732,7 +2029,8 @@ fn repaint_if_visible(ctx: &Rc<AppContext>) {
                     st.border_pulse,
                     clipboard_empty,
                     pending_phase,
-                    st.model.is_copy_only_batch(),
+                    st.model.active_is_copy_only(),
+                    st.settings.thumbnails_enabled,
                     st.pos,
                     st.dpi,
                 ))
@@ -1741,6 +2039,7 @@ fn repaint_if_visible(ctx: &Rc<AppContext>) {
 
         let Some((
             items,
+            selected_indices,
             view_mode,
             scroll_offset,
             keep_open,
@@ -1750,6 +2049,7 @@ fn repaint_if_visible(ctx: &Rc<AppContext>) {
             clipboard_empty,
             pending_phase,
             copy_only,
+            thumbnails_enabled,
             pos,
             dpi,
         )) = snapshot
@@ -1760,6 +2060,7 @@ fn repaint_if_visible(ctx: &Rc<AppContext>) {
         // `ctx.state` is NOT borrowed across `paint_if_dirty` (`UpdateLayeredWindow` / `SHGetFileInfoW`).
         let paint_state = PaintState {
             items: &items,
+            selected_indices: &selected_indices,
             view_mode,
             scroll_offset,
             keep_open,
@@ -1769,6 +2070,7 @@ fn repaint_if_visible(ctx: &Rc<AppContext>) {
             clipboard_empty,
             pending_phase,
             copy_only,
+            thumbnails_enabled,
             pos,
             dpi,
             now,
@@ -1914,6 +2216,7 @@ fn handle_temp_worker_outcomes(ctx: &Rc<AppContext>) {
     }
 
     if changed {
+        enqueue_thumbnails_for_items(ctx);
         refresh_tray_tooltip(ctx);
         ctx.renderer.borrow_mut().mark_dirty();
         if visible {
@@ -1994,12 +2297,37 @@ fn collect_pinned_temp_paths(model: &ShelfModel, temp_dir: &Path) -> HashSet<Pat
     pinned
 }
 
+fn materialize_item_path(item: &mut ShelfItem, temp_dir: &Path) -> Result<(PathBuf, bool), String> {
+    match &item.kind {
+        ShelfItemKind::LocalPath => Ok((item.raw_path.clone(), true)),
+        ShelfItemKind::TempFile => Ok((item.raw_path.clone(), false)),
+        ShelfItemKind::VirtualText { text, .. } => {
+            let (path, _) = write_temp_text(temp_dir, text)?;
+            item.raw_path = path.clone();
+            Ok((path, false))
+        }
+        ShelfItemKind::VirtualUrl { url, .. } => {
+            let (path, _) = write_temp_url(temp_dir, url)?;
+            item.raw_path = path.clone();
+            Ok((path, false))
+        }
+        ShelfItemKind::PendingImage { .. } => {
+            Err("Cannot drag while image is still preparing".to_string())
+        }
+    }
+}
+
 fn prepare_outbound_payload(
     model: &mut ShelfModel,
+    drag_indices: &[usize],
     temp_dir: &Path,
 ) -> Result<OutboundDragPayload, String> {
-    if model.len() == 1 {
-        let item = &mut model.items_mut()[0];
+    if drag_indices.len() == 1 {
+        let idx = drag_indices[0];
+        let item = model
+            .items_mut()
+            .get_mut(idx)
+            .ok_or_else(|| "Selected item is out of bounds".to_string())?;
         match &item.kind {
             ShelfItemKind::VirtualText {
                 text,
@@ -2009,71 +2337,27 @@ fn prepare_outbound_payload(
                 url,
                 mode: TextDragMode::Text,
             } => return Ok(OutboundDragPayload::SingleUrl(url.clone())),
-            ShelfItemKind::VirtualText {
-                text,
-                mode: TextDragMode::File,
-            } => {
-                let (path, _) = write_temp_text(temp_dir, text)?;
-                item.raw_path = path.clone();
+            _ => {
+                let (path, allow_move) = materialize_item_path(item, temp_dir)?;
                 return Ok(OutboundDragPayload::Files {
                     paths: Arc::from(vec![path]),
-                    allow_move: false,
-                });
-            }
-            ShelfItemKind::VirtualUrl {
-                url,
-                mode: TextDragMode::File,
-            } => {
-                let (path, _) = write_temp_url(temp_dir, url)?;
-                item.raw_path = path.clone();
-                return Ok(OutboundDragPayload::Files {
-                    paths: Arc::from(vec![path]),
-                    allow_move: false,
-                });
-            }
-            ShelfItemKind::LocalPath => {
-                return Ok(OutboundDragPayload::Files {
-                    paths: Arc::from(vec![item.raw_path.clone()]),
-                    allow_move: true,
-                });
-            }
-            ShelfItemKind::TempFile | ShelfItemKind::PendingImage { .. } => {
-                return Ok(OutboundDragPayload::Files {
-                    paths: Arc::from(vec![item.raw_path.clone()]),
-                    allow_move: false,
+                    allow_move,
                 });
             }
         }
     }
 
-    let mut paths = Vec::with_capacity(model.len());
+    let mut paths = Vec::with_capacity(drag_indices.len());
     let mut allow_move = true;
+    let items = model.items_mut();
 
-    for item in model.items_mut() {
-        match &item.kind {
-            ShelfItemKind::LocalPath => {
-                paths.push(item.raw_path.clone());
-            }
-            ShelfItemKind::TempFile => {
-                allow_move = false;
-                paths.push(item.raw_path.clone());
-            }
-            ShelfItemKind::VirtualText { text, .. } => {
-                allow_move = false;
-                let (path, _) = write_temp_text(temp_dir, text)?;
-                item.raw_path = path.clone();
-                paths.push(path);
-            }
-            ShelfItemKind::VirtualUrl { url, .. } => {
-                allow_move = false;
-                let (path, _) = write_temp_url(temp_dir, url)?;
-                item.raw_path = path.clone();
-                paths.push(path);
-            }
-            ShelfItemKind::PendingImage { .. } => {
-                return Err("Cannot drag while image is still preparing".to_string());
-            }
-        }
+    for &idx in drag_indices {
+        let item = items
+            .get_mut(idx)
+            .ok_or_else(|| "Selected item is out of bounds".to_string())?;
+        let (path, item_allow_move) = materialize_item_path(item, temp_dir)?;
+        allow_move &= item_allow_move;
+        paths.push(path);
     }
 
     Ok(OutboundDragPayload::Files {
@@ -2134,7 +2418,161 @@ fn toggle_shake_enabled(ctx: &Rc<AppContext>) {
     refresh_tray_tooltip(ctx);
 }
 
+fn dock_to_edge(ctx: &Rc<AppContext>, edge: floater::core::state::DockEdge) {
+    // SAFETY: Cancels any stale hover timer before entering DockedTab state.
+    unsafe {
+        let _ = KillTimer(ctx.hwnd, TIMER_DOCK_HOVER);
+    }
+    let visible = {
+        let mut st = ctx.state.borrow_mut();
+        st.dock_hover_armed = false;
+        if !st.view_mode.is_docked() {
+            st.pre_dock_mode = st.view_mode;
+        }
+        let card_px = LayoutEngine::card_size(st.view_mode, st.dpi);
+        let (_, work_area) = monitor_metrics_for_point(POINT {
+            x: st.pos.x + card_px.width / 2,
+            y: st.pos.y + card_px.height / 2,
+        });
+        let tab_mode = ShelfViewMode::DockedTab(edge);
+        let tab_px = LayoutEngine::card_size(tab_mode, st.dpi);
+        let tab_pos = LayoutEngine::docked_tab_position(edge, tab_px, st.pos, card_px, work_area);
+        st.view_mode = tab_mode;
+        st.pos = tab_pos;
+        st.hovered_target = HitTarget::None;
+        st.guard.visible
+    };
+    ctx.renderer.borrow_mut().mark_dirty();
+    if visible {
+        repaint_if_visible(ctx);
+    }
+}
+
+fn expand_from_dock(ctx: &Rc<AppContext>) {
+    // SAFETY: Clears one-shot dock hover timer once expanded.
+    unsafe {
+        let _ = KillTimer(ctx.hwnd, TIMER_DOCK_HOVER);
+    }
+    let (visible, commit_args) = {
+        let mut st = ctx.state.borrow_mut();
+        st.dock_hover_armed = false;
+        let Some(edge) = st.view_mode.dock_edge() else {
+            return;
+        };
+        let tab_px = LayoutEngine::card_size(st.view_mode, st.dpi);
+        let (_, work_area) = monitor_metrics_for_point(POINT {
+            x: st.pos.x + tab_px.width / 2,
+            y: st.pos.y + tab_px.height / 2,
+        });
+        let target_mode = st.pre_dock_mode.normalize(st.model.len());
+        let card_px = LayoutEngine::card_size(target_mode, st.dpi);
+        let next_pos =
+            LayoutEngine::undocked_card_position(edge, card_px, st.pos, tab_px, work_area);
+        st.view_mode = target_mode;
+        st.pos = next_pos;
+        st.hovered_target = HitTarget::None;
+        st.settings.last_position = Some(WindowPosition {
+            x: next_pos.x,
+            y: next_pos.y,
+            monitor_dpi: st.dpi,
+        });
+        (
+            st.guard.visible,
+            (
+                st.settings.keep_open,
+                st.settings.shake_enabled,
+                st.settings.last_position,
+            ),
+        )
+    };
+    persist_ui_and_shake_state(
+        &ctx.settings_path,
+        commit_args.0,
+        commit_args.1,
+        commit_args.2,
+    );
+    ctx.renderer.borrow_mut().mark_dirty();
+    if visible {
+        repaint_if_visible(ctx);
+    } else {
+        show_shelf(ctx, false);
+    }
+}
+
+fn toggle_dock_state(ctx: &Rc<AppContext>) {
+    let dock_target = {
+        let st = ctx.state.borrow();
+        if st.view_mode.is_docked() {
+            None
+        } else {
+            let card_px = LayoutEngine::card_size(st.view_mode, st.dpi);
+            let (_, work_area) = monitor_metrics_for_point(POINT {
+                x: st.pos.x + card_px.width / 2,
+                y: st.pos.y + card_px.height / 2,
+            });
+            let mid_x = st.pos.x + card_px.width / 2;
+            let work_mid = work_area.left + (work_area.right - work_area.left) / 2;
+            let edge = if mid_x <= work_mid {
+                floater::core::state::DockEdge::Left
+            } else {
+                floater::core::state::DockEdge::Right
+            };
+            Some((edge, st.guard.visible))
+        }
+    };
+    match dock_target {
+        None => expand_from_dock(ctx),
+        Some((edge, visible)) => {
+            dock_to_edge(ctx, edge);
+            if !visible {
+                show_shelf(ctx, false);
+            }
+        }
+    }
+}
+
+fn enqueue_thumbnails_for_items(ctx: &Rc<AppContext>) {
+    let jobs: Vec<(PathBuf, String, u64)> = {
+        let st = ctx.state.borrow();
+        if !st.settings.thumbnails_enabled || !st.guard.visible || st.model.is_empty() {
+            return;
+        }
+        let Ok(renderer) = ctx.renderer.try_borrow() else {
+            return;
+        };
+        let epoch = st.guard.clear_epoch;
+        st.model
+            .items()
+            .iter()
+            .filter(|item| {
+                !item.is_dir
+                    && matches!(
+                        item.kind,
+                        ShelfItemKind::LocalPath | ShelfItemKind::TempFile
+                    )
+                    && is_thumbnail_candidate_ext(&item.icon_key.0)
+                    && !renderer.has_thumbnail(&item.normalized_key)
+            })
+            .take(32)
+            .map(|item| (item.raw_path.clone(), item.normalized_key.clone(), epoch))
+            .collect()
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    let st = ctx.state.borrow();
+    if let Some(worker) = st.worker.as_ref() {
+        for (path, key, epoch) in jobs {
+            worker.enqueue_thumbnail(path, key, epoch);
+        }
+    }
+}
+
 fn handle_reset_position(ctx: &Rc<AppContext>) {
+    // SAFETY: Clears any pending edge-dock timer on position reset.
+    unsafe {
+        let _ = KillTimer(ctx.hwnd, TIMER_DOCK_HOVER);
+    }
     let mut cursor = POINT::default();
     // SAFETY: Reads pointer monitor so Reset Shelf Position centers on the active screen.
     unsafe {
@@ -2144,6 +2582,10 @@ fn handle_reset_position(ctx: &Rc<AppContext>) {
 
     let (visible, keep_open, shake_enabled) = {
         let mut st = ctx.state.borrow_mut();
+        st.dock_hover_armed = false;
+        if st.view_mode.is_docked() {
+            st.view_mode = st.pre_dock_mode.normalize(st.model.len());
+        }
         let size = LayoutEngine::card_size(st.view_mode, mon_dpi);
         let centered = LayoutEngine::center_in_work_area(size, work_area);
         st.dpi = mon_dpi;
@@ -2219,7 +2661,7 @@ fn reload_settings_from_disk(ctx: &Rc<AppContext>) {
         .map(|hk| hk.reload(HOTKEY_ID_PASTE, &outcome.settings.paste_hotkey))
         .unwrap_or(Ok(()));
 
-    let (needs_spawn_hook, next_tooltip, mut tray) = {
+    let (needs_spawn_hook, undock_now, directwrite_fallback, next_tooltip, mut tray) = {
         let mut st = ctx.state.borrow_mut();
         st.hotkey = hotkey;
         if toggle_res.is_ok() {
@@ -2230,6 +2672,9 @@ fn reload_settings_from_disk(ctx: &Rc<AppContext>) {
         }
         st.settings.keep_open = outcome.settings.keep_open;
         st.settings.shake_enabled = outcome.settings.shake_enabled;
+        st.settings.edge_docking = outcome.settings.edge_docking;
+        st.settings.thumbnails_enabled = outcome.settings.thumbnails_enabled;
+        st.settings.directwrite_fallback = outcome.settings.directwrite_fallback;
         st.settings.excluded_apps = outcome.settings.excluded_apps;
         let tip = format_tray_tooltip(
             &st.settings.hotkey.display_label(),
@@ -2241,6 +2686,8 @@ fn reload_settings_from_disk(ctx: &Rc<AppContext>) {
         let tray = st.tray.take();
         (
             st.settings.shake_enabled && st.mouse_hook.is_none(),
+            !st.settings.edge_docking && st.view_mode.is_docked(),
+            st.settings.directwrite_fallback,
             tip,
             tray,
         )
@@ -2250,6 +2697,11 @@ fn reload_settings_from_disk(ctx: &Rc<AppContext>) {
         t.update_tooltip(next_tooltip);
     }
     ctx.state.borrow_mut().tray = tray;
+    {
+        let mut renderer = ctx.renderer.borrow_mut();
+        renderer.set_directwrite_fallback(directwrite_fallback);
+        renderer.mark_dirty();
+    }
 
     if needs_spawn_hook {
         match MouseHookThread::spawn(ctx.hwnd, WM_APP_SHAKE_TRIGGER) {
@@ -2282,19 +2734,64 @@ fn reload_settings_from_disk(ctx: &Rc<AppContext>) {
         );
     }
 
-    ctx.renderer.borrow_mut().mark_dirty();
-    if ctx.state.borrow().guard.visible {
-        repaint_if_visible(ctx);
+    if undock_now {
+        expand_from_dock(ctx);
+    } else {
+        enqueue_thumbnails_for_items(ctx);
+        if ctx.state.borrow().guard.visible {
+            repaint_if_visible(ctx);
+        }
     }
 }
 
 fn flush_local_prune_if_needed(ctx: &Rc<AppContext>) {
-    let should_kill_timer = {
+    let updated = {
         let mut st = ctx.state.borrow_mut();
         if !(st.settings.keep_open && st.guard.reconcile_pending) {
             return;
         }
         st.guard.reconcile_pending = false;
+
+        let missing_candidates: Vec<(String, PathBuf, floater::core::model::NtfsFileId)> = st
+            .model
+            .items()
+            .iter()
+            .filter_map(|item| {
+                let id = item.file_id?;
+                if matches!(item.kind, ShelfItemKind::LocalPath)
+                    && is_local_fixed_path(&item.raw_path)
+                    && !path_exists_no_hydrate(&item.raw_path)
+                {
+                    Some((item.normalized_key.clone(), item.raw_path.clone(), id))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut healed_any = false;
+        for (old_key, old_path, id) in missing_candidates {
+            if let Some(new_path) = heal_moved_path_by_id(&old_path, id) {
+                let new_display_name = new_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| new_path.to_string_lossy().into_owned());
+                let new_key = new_path.to_string_lossy().to_lowercase();
+                let new_ext = new_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if st
+                    .model
+                    .heal_item_path(&old_key, new_path, new_display_name, new_key, new_ext)
+                {
+                    healed_any = true;
+                }
+            }
+        }
+
         let pruned = st.model.prune_missing(|p| {
             if is_local_fixed_path(p) {
                 path_exists_no_hydrate(p)
@@ -2305,14 +2802,14 @@ fn flush_local_prune_if_needed(ctx: &Rc<AppContext>) {
         if pruned > 0 {
             st.view_mode = st.view_mode.normalize(st.model.len());
         }
-        pruned > 0
+        healed_any || pruned > 0
     };
 
     // SAFETY: Cancels pending delayed prune timer since local validation ran synchronously.
     unsafe {
         let _ = KillTimer(ctx.hwnd, TIMER_PRUNE_DELAY);
     }
-    if should_kill_timer {
+    if updated {
         refresh_tray_tooltip(ctx);
         ctx.renderer.borrow_mut().mark_dirty();
     }

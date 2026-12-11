@@ -120,7 +120,7 @@ Non-file drops materialize in <code>%LOCALAPPDATA%\Floater\TempDrop\</code> with
 </td>
 <td align="center">
 <h3>🪟 Square & List Modes</h3>
-Starts as a Dark Navy-Slate Glass <code>220×220</code> Pure Square (<code>r = 24 px</code>) with stacked icons; expand to a <code>300×308</code> scrollable 5-row list (up to <code>5,000</code> items).
+Starts as an Obsidian Minimalist <code>220×220</code> Pure Square (<code>r = 24 px</code>) with soft drop shadow and floating icons; expand to a <code>300×308</code> scrollable 5-row list (up to <code>5,000</code> items).
 </td>
 </tr>
 <tr>
@@ -211,7 +211,7 @@ Floater is a layered native Windows application with strict separation between p
 </td>
 <td width="50%">
 
-**Pure-CPU Renderer (`src/render/`)** — Renders the Dark Navy-Slate Glass card (`#111827` -> `#1A2234`) with Cyan–Royal Blue (`#38BDF8` -> `#2563EB`) drop-hover glow, vector cloud silhouette, `48×48` Shell icon LRU + rotated stacked draw, `fontdue` (`segoeui.ttf`) text, `"Preparing..."` progress pill, and `240×44` `SHDRAGIMAGE` via `tiny-skia` into `CreateDIBSection` + `UpdateLayeredWindow`.
+**Pure-CPU Renderer (`src/render/`)** — Renders the Obsidian Minimalist card (`#242427` -> `#1B1B1E`) with calm blue (`#3B82F6` / `#60A5FA`) drop-hover glow, soft outer drop shadow, dashed drop-zone empty state, `48×48` Shell icon/thumbnail LRU + rotated floating draw, `fontdue` + CPU DirectWrite fallback text, `"Preparing..."` progress pill, and `240×44` `SHDRAGIMAGE` via `tiny-skia` into `CreateDIBSection` + `UpdateLayeredWindow`.
 
 </td>
 </tr>
@@ -272,12 +272,12 @@ Floater is a layered native Windows application with strict separation between p
 2. **Summon While Dragging** — Drag files from Explorer or images/text/links from a browser and either **shake the cursor** (`VK_LBUTTON` held) or press **`Win + \`**.
 3. **Stage from Clipboard** — Click the bottom **`Paste`** pill, press **`Win + Shift + \`**, or choose **Add from Clipboard** in the tray menu. If empty, the square briefly shows `"Clipboard empty"`; while bitmap PNG encoding runs in the background, it shows `"Preparing..."` with an animated progress pill and **`Cancel`**.
 4. **Adjust Single Text/URL Mode (Optional)** — If the shelf holds 1 text snippet or URL, click the **`Text`** / **`File`** pill before dragging to switch between inline paste and file drop.
-5. **Drag Out** — Click and drag inside the center **list/drop body** to deliver to Explorer, browsers, or chat apps (`Esc` or right-click cancels). Non-local or mixed batches display a subtle `Copy only` indicator.
+5. **Drag Out** — Click and drag inside the center **list/drop body** to deliver to Explorer, browsers, or chat apps (`Esc` or right-click cancels). In **Expanded List**, click (`Ctrl+click` / `Shift+click`) rows to select a subset and drag only those selected items (leaving unselected items staged when `Keep-Open` is off; click the sole selected row or empty list space to return to drag-all mode). Non-local or mixed batches display a subtle `Copy only` indicator.
 
 ### Shelf Views & Card Controls
 
-- **Pure Square Mode (`220×220`, default):** Frameless Dark Navy-Slate Glass card (`r = 24 px`) with top-left `×` (Hide), top-right `Pin` (`Keep-Open`), conditional `≡` (Expand to list when `>= 1` item is staged), divider-free top drag region, center drop/stacked-icon drag-out zone, and contextual bottom pill buttons (`Paste`, `Cancel`, `Text`/`File` + `Clear`, or `Paste` + `Clear`).
-- **Expanded List Mode (`300×308`, `r = 22 px`):** Shows up to `5` scrollable rows with per-item `×` remove buttons, collapse-to-square toggle, `Paste`/`Cancel`, and `Clear` (auto-collapsing back to Pure Square when empty).
+- **Pure Square Mode (`220×220`, default):** Frameless Obsidian Minimalist card (`r = 24 px`) with soft outer drop shadow, top-left ghost `×` (Hide), top-right `Pin` (`Keep-Open`), conditional `≡` (Expand to list when `>= 1` item is staged), divider-free top drag region, center dashed drop-zone / floating stacked-icon drag-out zone, and contextual bottom pill buttons (`Paste`, `Cancel`, `Text`/`File` + `Clear`, or `Paste` + `Clear`).
+- **Expanded List Mode (`300×308`, `r = 22 px`):** Shows up to `5` scrollable rows with `Ctrl`/`Shift` + click multi-selection, per-item `×` remove buttons, collapse-to-square toggle, `Paste`/`Cancel`, and `Clear` (auto-collapsing back to Pure Square when empty).
 
 ### System Tray Menu (Right-Click)
 
@@ -290,9 +290,10 @@ Floater is a layered native Windows application with strict separation between p
 | **Start with Windows** | Registers/unregisters `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Floater` for automatic login launch. |
 | **Clear Shelf** | Shown when items are staged; clears all entries from the shelf. |
 | **Clear Temp Cache** | Removes active `TempDrop` / pending rows (preserving local files) and deletes unlocked cached files. |
+| **Dock to Edge** / **Undock Shelf** | Snaps the shelf into a slim `28×104` screen-edge tab (auto-expanding on hover, click, or drag-over) or expands it back. |
 | **Reset Shelf Position** | Clears saved coordinates and centers the shelf inside the active monitor's work area (`rcWork`). |
 | **Open Settings** | Creates `%LOCALAPPDATA%\Floater\settings.json` if missing and opens it. |
-| **Reload Settings** | Reloads hotkeys, `keep_open`, `shake_enabled`, `excluded_apps`, and updates the tray shortcut tooltip live. |
+| **Reload Settings** | Reloads hotkeys, `keep_open`, `shake_enabled`, `edge_docking`, `thumbnails_enabled`, `directwrite_fallback`, `excluded_apps`, and updates the tray shortcut tooltip live. |
 | **Open TempDrop Folder** | Opens `%LOCALAPPDATA%\Floater\TempDrop\` in File Explorer. |
 | **Open Log Folder** | Opens `%LOCALAPPDATA%\Floater\logs\` in File Explorer. |
 | **Exit** | Saves preferences safely, stops background threads, revokes OLE drag-drop, and exits. |
@@ -308,6 +309,9 @@ Preferences live at `%LOCALAPPDATA%\Floater\settings.json` (`schema_version: 1`,
   "schema_version": 1,
   "keep_open": false,
   "shake_enabled": true,
+  "edge_docking": true,
+  "thumbnails_enabled": true,
+  "directwrite_fallback": true,
   "excluded_apps": [],
   "hotkey": {
     "modifiers": ["Win"],
@@ -325,6 +329,7 @@ Preferences live at `%LOCALAPPDATA%\Floater\settings.json` (`schema_version: 1`,
 }
 ```
 
+- **`edge_docking` / `thumbnails_enabled` / `directwrite_fallback`:** Optional boolean toggles (all default to `true`) controlling snap-to-edge tab docking, `32`-entry CPU WIC image thumbnails, and CPU-only DirectWrite fallback for non-Latin/CJK/Emoji glyphs.
 - **`excluded_apps`:** List of process names (e.g. `["valorant.exe", "photoshop.exe"]`), normalized to lowercase `.exe` basenames, where cursor shake is suppressed when focused.
 - **`hotkey` / `paste_hotkey`:** Case-insensitive modifiers (`"Win"`, `"Alt"`, `"Ctrl"`, `"Shift"`) + `vk` (`"A"`–`"Z"`, `"0"`–`"9"`, `"F1"`–`"F12"`, `"Space"`, `"Tab"`, `"Insert"`, `"Delete"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"`, `"VK_OEM_1"`–`"VK_OEM_8"`). Non-function keys require at least one modifier.
 
@@ -392,16 +397,16 @@ Automated CI and tagged Windows x64 GitHub Releases (`-setup.exe`, `.msi`, `.exe
 ## Roadmap
 
 - ✅ Pure-Rust Windows 10/11 floating shelf (`WS_EX_NOACTIVATE`, `< 30 MB` RAM)
-- ✅ Dropover `CompactSquare` (`220×220`) & `ExpandedList` (`300×308`) Dark Navy-Slate Glass UI
+- ✅ Dropover-inspired `CompactSquare` (`220×220`) & `ExpandedList` (`300×308`) Obsidian Minimalist UI with soft CPU drop shadow
 - ✅ `CF_HDROP` + `TempDrop` non-file staging (`24h` TTL / `500 MB` LRU) & `Win + Shift + \` clipboard paste
 - ✅ Format-isolated `IDataObject` (`"Text"` / `"File"` toggle & `Copy only` guard)
 - ✅ Default-on `WH_MOUSE_LL` cursor shake with fullscreen & `excluded_apps` suppression
 - ✅ Tray **Start with Windows**, dynamic tooltip, NSIS (`.exe`) & WiX (`.msi`) installers
-- ⚪ Partial multi-select drag-out (`Ctrl` / `Shift` + click)
-- ⚪ Screen-edge docking tab
-- ⚪ NTFS `FileIdInfo` path healing after same-volume moves under `Keep-Open`
-- ⚪ Lightweight cached image thumbnails (`< 30 MB` RAM ceiling)
-- ⚪ CPU DirectWrite fallback for full Unicode/CJK/Emoji filenames
+- ✅ Partial multi-select drag-out (`Ctrl` / `Shift` + click)
+- ✅ Screen-edge docking tab
+- ✅ NTFS `FileIdInfo` path healing after same-volume moves under `Keep-Open`
+- ✅ Lightweight cached image thumbnails (`< 30 MB` RAM ceiling)
+- ✅ CPU DirectWrite fallback for full Unicode/CJK/Emoji filenames
 - ⚪ Multi-shelf workspace (`max_shelves = 2–3`)
 
 This is a short roadmap preview. See the full roadmap in [BACKLOG.md](BACKLOG.md) and release history in [CHANGELOG.md](CHANGELOG.md).

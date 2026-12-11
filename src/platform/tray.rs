@@ -33,6 +33,7 @@ pub const CMD_CLEAR_TEMP_CACHE: usize = 1010;
 pub const CMD_START_WITH_WINDOWS: usize = 1011;
 pub const CMD_OPEN_TEMP_FOLDER: usize = 1012;
 pub const CMD_RESET_POSITION: usize = 1013;
+pub const CMD_TOGGLE_DOCK: usize = 1014;
 
 /// Snapshot of checked/visible menu item states rendered in the tray context menu.
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +43,7 @@ pub struct TrayMenuState {
     pub shake_enabled: bool,
     pub start_with_windows: bool,
     pub has_items: bool,
+    pub is_docked: bool,
 }
 
 /// Manages the system tray icon, `TaskbarCreated` recovery, context menu, and balloons.
@@ -146,6 +148,12 @@ impl TrayController {
                 CMD_CLEAR_TEMP_CACHE,
                 w!("Clear Temp Cache"),
             );
+            let dock_label = if state.is_docked {
+                w!("Undock Shelf")
+            } else {
+                w!("Dock to Edge")
+            };
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_DOCK, dock_label);
             let _ = AppendMenuW(
                 hmenu,
                 MF_STRING,
