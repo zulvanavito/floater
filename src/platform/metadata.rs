@@ -639,10 +639,18 @@ mod tests {
         std::fs::rename(&orig_path, &moved_path).expect("move on same volume");
 
         let healed = heal_moved_path_by_id(&orig_path, file_id).expect("heal moved path");
-        assert!(paths_equal_ci(
-            &healed.to_string_lossy(),
-            &moved_path.to_string_lossy()
-        ));
+        let canonical_moved = std::fs::canonicalize(&moved_path)
+            .map(|p| PathBuf::from(strip_extended_prefix_if_short(&p.to_string_lossy())))
+            .unwrap_or_else(|_| moved_path.clone());
+        assert!(
+            paths_equal_ci(
+                &healed.to_string_lossy(),
+                &canonical_moved.to_string_lossy()
+            ),
+            "expected healed path '{}' to match canonical moved path '{}'",
+            healed.display(),
+            canonical_moved.display()
+        );
 
         let png_path = base.join("tiny.png");
         {
